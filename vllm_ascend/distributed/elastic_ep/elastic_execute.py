@@ -26,6 +26,7 @@ from vllm_ascend.compilation.acl_graph import (
     set_draft_graph_params,
     set_graph_params,
 )
+from vllm_ascend.distributed.device_communicators.pyhccl import defer_pyhccl_warmup
 from vllm_ascend.distributed.elastic_ep.standby_state import (
     create_ascend_standby_groups,
     pop_ascend_standby_groups,
@@ -172,21 +173,24 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         reconfig_request: ReconfigureDistributedRequest,
         use_all2all: bool,
     ) -> None:
-        super()._prepare_standby_groups(reconfig_request, use_all2all)
-        new_dp_size = reconfig_request.new_data_parallel_size
-        new_world_size_across_dp = self.worker.vllm_config.parallel_config.world_size * new_dp_size
-        # Register the standby EPLB group: its torch PGs are consumed through
-        # torch.distributed module-level APIs. Paired with _destroy_retired_groups.
-        standby_eplb_group = get_standby_eplb_group()
-        if standby_eplb_group is not None:
-            register_stateless_coordinator_pgs(standby_eplb_group)
-        # Create the MC2 standby group after the upstream groups (boot order).
-        create_ascend_standby_groups(
-            new_dp_size=new_dp_size,
-            new_world_size_across_dp=new_world_size_across_dp,
-            master_ip=reconfig_request.new_data_parallel_master_ip,
-            coord_store_port=reconfig_request.coord_store_port,
-        )
+        # Standby groups must stay inactive until commit. A PyHccl collective
+        # in the async preparation thread can deadlock with the active topology.
+        with defer_pyhccl_warmup():
+            super()._prepare_standby_groups(reconfig_request, use_all2all)
+            new_dp_size = reconfig_request.new_data_parallel_size
+            new_world_size_across_dp = self.worker.vllm_config.parallel_config.world_size * new_dp_size
+            # Register the standby EPLB group: its torch PGs are consumed through
+            # torch.distributed module-level APIs. Paired with _destroy_retired_groups.
+            standby_eplb_group = get_standby_eplb_group()
+            if standby_eplb_group is not None:
+                register_stateless_coordinator_pgs(standby_eplb_group)
+            # Create the MC2 standby group after the upstream groups (boot order).
+            create_ascend_standby_groups(
+                new_dp_size=new_dp_size,
+                new_world_size_across_dp=new_world_size_across_dp,
+                master_ip=reconfig_request.new_data_parallel_master_ip,
+                coord_store_port=reconfig_request.coord_store_port,
+            )
 
     def _release_cuda_graphs(self) -> None:
         runner = self.worker.model_runner
