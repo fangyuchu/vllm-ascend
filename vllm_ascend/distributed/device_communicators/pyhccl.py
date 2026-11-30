@@ -16,6 +16,10 @@
 #
 
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup, ReduceOp
@@ -33,6 +37,18 @@ from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import (
 )
 from vllm_ascend.utils import current_stream
 
+_DEFER_WARMUP: ContextVar[bool] = ContextVar("vllm_ascend_defer_pyhccl_warmup", default=False)
+
+
+@contextmanager
+def defer_pyhccl_warmup() -> Iterator[None]:
+    """Create communicators without issuing a collective warmup."""
+    token = _DEFER_WARMUP.set(True)
+    try:
+        yield
+    finally:
+        _DEFER_WARMUP.reset(token)
+
 
 class PyHcclCommunicator:
     def __init__(
@@ -40,6 +56,7 @@ class PyHcclCommunicator:
         group: ProcessGroup | StatelessProcessGroup,
         device: int | str | torch.device,
         library_path: str | None = None,
+        warmup: bool = True,
     ):
         """
         Args:
@@ -49,6 +66,7 @@ class PyHcclCommunicator:
                 it will be bind to f"npu:{local_rank}".
             library_path: the path to the HCCL library. If None, it will
                 use the default library path.
+            warmup: Whether to issue a collective after communicator creation.
         It is the caller's responsibility to make sure each communicator
         is bind to a unique device.
         """
@@ -120,12 +138,13 @@ class PyHcclCommunicator:
         with torch.npu.device(device):
             self.comm: hcclComm_t = self.hccl.hcclCommInitRank(self.world_size, self.unique_id, self.rank)
 
-            stream = current_stream()
-            # A small all_reduce for warmup.
-            data = torch.zeros(1, device=device)
-            self.all_reduce(data)
-            stream.synchronize()
-            del data
+            if warmup and not _DEFER_WARMUP.get():
+                stream = current_stream()
+                # A small all_reduce for warmup.
+                data = torch.zeros(1, device=device)
+                self.all_reduce(data)
+                stream.synchronize()
+                del data
 
     def close(self) -> None:
         """Destroy the native communicator at most once."""
