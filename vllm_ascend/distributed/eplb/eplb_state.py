@@ -55,6 +55,11 @@ EXPERT_MAPPING_EP_SIZE: ContextVar[int] = ContextVar("vllm_ascend_expert_mapping
 _ALLGATHER_SOURCE_MASK_SLOTS = "eplb_allgather_source_mask_slots"
 
 
+def _clone_as_regular_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    with torch.inference_mode(False):
+        return tensor.clone()
+
+
 @contextmanager
 def _configured_upstream_policy(name: str, policy: AbstractEplbPolicy | None) -> Iterator[None]:
     """Expose an Ascend policy only while upstream initializes its state."""
@@ -256,10 +261,11 @@ def refresh_model_routing_tables(
         # Async layer refreshes follow changed-layer commits. Comparing the
         # device maps here would synchronize the foreground inference stream.
         if layer_idx is not None or not torch.equal(current_map, model_state._allgather_physical_map):
-            if model_state._allgather_physical_map.shape == current_map.shape:
+            snapshot = model_state._allgather_physical_map
+            if snapshot.shape == current_map.shape and not snapshot.is_inference() and not current_map.is_inference():
                 model_state._allgather_physical_map.copy_(current_map)
             else:
-                model_state._allgather_physical_map = current_map.clone()
+                model_state._allgather_physical_map = _clone_as_regular_tensor(current_map)
             model_state.expert_load_pass.zero_()
             model_state.expert_load_window.zero_()
             if hasattr(model_state, "_load_mapping_generation"):
@@ -383,7 +389,7 @@ class AscendEplbState(_eplb_state.EplbState):
         # which already carries the new mapping by the time the tables refresh.
         key = hash_config_cached(model_config)
         model_state = self.model_states[key]
-        model_state._allgather_physical_map = model_state.physical_to_logical_map.clone()
+        model_state._allgather_physical_map = _clone_as_regular_tensor(model_state.physical_to_logical_map)
         if self._tracks_load_sample_axis:
             self._initialize_load_stats_state(model_state)
         role = "draft" if model_name is not None else "target"
@@ -865,13 +871,13 @@ class AscendEplbState(_eplb_state.EplbState):
         if isinstance(communicator, AscendHixlEplbCommunicator):
             # HIXL resolves expert weights lazily at first transfer (elastic EP
             # rebuilds them on switch), and the state stays the session owner.
-            model_state = self.model_states[model_config.compute_hash()]
+            model_state = self.model_states[hash_config_cached(model_config)]
             communicator.bind_weights_provider(model_state)
             communicator.bind_session_owner(self)
         return communicator
 
     def update_communicator(self, model_config: Any, communicator: Any) -> None:
-        model_state = self.model_states[model_config.compute_hash()]
+        model_state = self.model_states[hash_config_cached(model_config)]
         retired = model_state.communicator
         if isinstance(retired, AscendHixlEplbCommunicator) and retired is not communicator:
             # Free the retired session's registrations first: HIXL rejects
@@ -1034,5 +1040,5 @@ class AscendEplbState(_eplb_state.EplbState):
             refresh_model_routing_tables(model_state)
             # Elastic EP builds the state here instead of through add_model, so
             # seed the placement snapshot on the same terms.
-            model_state._allgather_physical_map = model_state.physical_to_logical_map.clone()
+            model_state._allgather_physical_map = _clone_as_regular_tensor(model_state.physical_to_logical_map)
         return state
