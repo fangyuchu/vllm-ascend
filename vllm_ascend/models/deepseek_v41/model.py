@@ -2075,17 +2075,16 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
     model_cls = DeepseekV41Model
 
-    # Checkpoint weights use the native DSV4.1 naming (ffn/w1/w3/w2, no
-    # "model." prefix, ".scale" quant suffixes); mirrors the inline renames of
-    # ``_load_model_weights`` so the FT scale-down expert reload can match
-    # checkpoint keys against the runtime namespace.
     hf_to_vllm_mapper = WeightsMapper(
+        # Checkpoints omit the top-level ``model.`` prefix.
         orig_to_new_regex={
             re.compile(r"^(?!model)"): "model.",
             # Engram scales land on ``weight_scale_inv`` rather than the generic
             # weight_scale produced by the suffix rule below.
             re.compile(r"\.engram\.embed\.scale$"): ".engram.embed.weight_scale_inv",
         },
+        # Checkpoint experts use ``ffn`` with ``w1/w2/w3``; the runtime uses
+        # ``mlp`` with ``gate/down/up``.
         orig_to_new_substr={
             ".w1.": ".gate_proj.",
             ".w2.": ".down_proj.",
