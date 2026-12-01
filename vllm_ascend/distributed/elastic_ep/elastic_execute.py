@@ -9,6 +9,7 @@ import torch.nn as nn
 from torch.distributed import P2POp
 from vllm.compilation.wrapper import reset_compile_wrapper
 from vllm.config import set_current_vllm_config
+from vllm.config.utils import hash_config_cached
 from vllm.distributed import get_dp_group, get_ep_group, get_tp_group
 from vllm.distributed.elastic_ep.elastic_execute import ElasticEPScalingExecutor
 from vllm.distributed.elastic_ep.standby_state import get_standby_eplb_group
@@ -26,7 +27,6 @@ from vllm_ascend.compilation.acl_graph import (
     set_draft_graph_params,
     set_graph_params,
 )
-from vllm_ascend.distributed.device_communicators.pyhccl import defer_pyhccl_warmup
 from vllm_ascend.distributed.elastic_ep.standby_state import (
     create_ascend_standby_groups,
     pop_ascend_standby_groups,
@@ -173,24 +173,21 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         reconfig_request: ReconfigureDistributedRequest,
         use_all2all: bool,
     ) -> None:
-        # Standby groups must stay inactive until commit. A PyHccl collective
-        # in the async preparation thread can deadlock with the active topology.
-        with defer_pyhccl_warmup():
-            super()._prepare_standby_groups(reconfig_request, use_all2all)
-            new_dp_size = reconfig_request.new_data_parallel_size
-            new_world_size_across_dp = self.worker.vllm_config.parallel_config.world_size * new_dp_size
-            # Register the standby EPLB group: its torch PGs are consumed through
-            # torch.distributed module-level APIs. Paired with _destroy_retired_groups.
-            standby_eplb_group = get_standby_eplb_group()
-            if standby_eplb_group is not None:
-                register_stateless_coordinator_pgs(standby_eplb_group)
-            # Create the MC2 standby group after the upstream groups (boot order).
-            create_ascend_standby_groups(
-                new_dp_size=new_dp_size,
-                new_world_size_across_dp=new_world_size_across_dp,
-                master_ip=reconfig_request.new_data_parallel_master_ip,
-                coord_store_port=reconfig_request.coord_store_port,
-            )
+        super()._prepare_standby_groups(reconfig_request, use_all2all)
+        new_dp_size = reconfig_request.new_data_parallel_size
+        new_world_size_across_dp = self.worker.vllm_config.parallel_config.world_size * new_dp_size
+        # Register the standby EPLB group: its torch PGs are consumed through
+        # torch.distributed module-level APIs. Paired with _destroy_retired_groups.
+        standby_eplb_group = get_standby_eplb_group()
+        if standby_eplb_group is not None:
+            register_stateless_coordinator_pgs(standby_eplb_group)
+        # Create the MC2 standby group after the upstream groups (boot order).
+        create_ascend_standby_groups(
+            new_dp_size=new_dp_size,
+            new_world_size_across_dp=new_world_size_across_dp,
+            master_ip=reconfig_request.new_data_parallel_master_ip,
+            coord_store_port=reconfig_request.coord_store_port,
+        )
 
     def _release_cuda_graphs(self) -> None:
         runner = self.worker.model_runner
@@ -284,7 +281,8 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         eplb_state = self.worker.model_runner.eplb_state
         if eplb_state is None:
             return
-        model_state = eplb_state.model_states.get(self.worker.model_runner.model_config.compute_hash())
+        model_config = self.worker.model_runner.model_config
+        model_state = eplb_state.model_states.get(hash_config_cached(model_config))
         if model_state is None:
             return
         retired = model_state.communicator
@@ -337,7 +335,6 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
                 runner.max_num_tokens,
                 is_profile=True,
                 skip_eplb=True,
-                randomize_inputs=self.worker.randomize_dummy_inputs,
             )
             self.worker.compile_or_warm_up_model()
         lock_workspace()

@@ -16,10 +16,6 @@
 #
 
 
-from collections.abc import Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
-
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup, ReduceOp
@@ -36,18 +32,6 @@ from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import (
     hcclUniqueId,
 )
 from vllm_ascend.utils import current_stream
-
-_DEFER_WARMUP: ContextVar[bool] = ContextVar("vllm_ascend_defer_pyhccl_warmup", default=False)
-
-
-@contextmanager
-def defer_pyhccl_warmup() -> Iterator[None]:
-    """Create communicators without issuing a collective warmup."""
-    token = _DEFER_WARMUP.set(True)
-    try:
-        yield
-    finally:
-        _DEFER_WARMUP.reset(token)
 
 
 class PyHcclCommunicator:
@@ -138,7 +122,7 @@ class PyHcclCommunicator:
         with torch.npu.device(device):
             self.comm: hcclComm_t = self.hccl.hcclCommInitRank(self.world_size, self.unique_id, self.rank)
 
-            if warmup and not _DEFER_WARMUP.get():
+            if warmup:
                 stream = current_stream()
                 # A small all_reduce for warmup.
                 data = torch.zeros(1, device=device)
