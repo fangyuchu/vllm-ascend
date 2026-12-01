@@ -305,6 +305,12 @@ class NPUWorker(GPUWorker):
         # Ascend's worker still owns the HCCL pipeline sends and their handles.
         self._pp_send_work: list[Handle] = []
 
+        from vllm_ascend.distributed.elastic_ep.elastic_execute import AscendElasticEPScalingExecutor
+
+        self.elastic_ep_executor: AscendElasticEPScalingExecutor | None = None
+        if self.parallel_config.enable_elastic_ep:
+            self.elastic_ep_executor = AscendElasticEPScalingExecutor(self)
+
         if self.cache_config.cache_dtype == "auto":
             self.cache_dtype = self.model_config.dtype
         else:
@@ -1099,7 +1105,7 @@ class NPUWorker(GPUWorker):
             output.__class__ = AscendAsyncOutput
         return output
 
-    def load_model(self) -> None:
+    def load_model(self, *, load_dummy_weights: bool = False) -> None:
         if self.vllm_config.model_config.enable_sleep_mode:
             allocator = CaMemAllocator.get_instance()
             context = allocator.use_memory_pool(tag="weights")
@@ -1121,12 +1127,13 @@ class NPUWorker(GPUWorker):
             if self.vllm_config.model_config.enable_sleep_mode and not vllm_version_is("0.35.0"):
                 # Runtime state must survive a weights-only reload.
                 self.model_runner.load_model(
+                    load_dummy_weights=load_dummy_weights,
                     weights_allocation_context=context,
                     runtime_allocation_context=allocator.use_memory_pool(tag="runtime"),
                 )
             else:
                 with context:
-                    self.model_runner.load_model()
+                    self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
@@ -1749,6 +1756,9 @@ class NPUWorker(GPUWorker):
         except Exception as e:
             logger.error("query NPU card %s for rank %s fail: %s", card_id, self.local_rank, e)
         return
+
+    def elastic_ep_execute(self, execute_method: str, *args, **kwargs):
+        return self.elastic_ep_executor.execute(execute_method, *args, **kwargs)
 
 
 def resolve_card_id_for_health(visible_device_id: int) -> tuple[int | None, str | None]:
