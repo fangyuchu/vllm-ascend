@@ -1457,16 +1457,6 @@ def _fix_upstream_eplb_config(vllm_config: VllmConfig, ascend_config: AscendConf
     if not vllm_config.parallel_config.enable_eplb:
         return
     upstream_eplb_config = vllm_config.parallel_config.eplb_config
-    if vllm_config.parallel_config.enable_elastic_ep:
-        if upstream_eplb_config.use_async:
-            raise ValueError("Async EPLB is not supported with elastic EP on Ascend.")
-        if upstream_eplb_config.communicator not in (None, "pynccl"):
-            raise ValueError(
-                "Elastic EP on Ascend requires the pynccl communicator "
-                f"(PyHccl-backed), but got {upstream_eplb_config.communicator!r}."
-            )
-        upstream_eplb_config.communicator = "pynccl"
-        return
     if ascend_config.eplb_config.mode == "static":
         upstream_eplb_config.__dict__.pop("_vllm_ascend_eplb_auto_selected", None)
         load_format = getattr(getattr(vllm_config, "load_config", None), "load_format", None)
