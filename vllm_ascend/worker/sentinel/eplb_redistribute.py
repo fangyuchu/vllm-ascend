@@ -191,7 +191,7 @@ def _get_ckpt_name_mapper(model: torch.nn.Module) -> Callable[[str], str]:
 
 
 def _layer_lookup_keys(layer: torch.nn.Module, module_paths: dict[int, str]) -> set[str]:
-    """Checkpoint key prefixes of one MoE layer: its layer_name and registered path."""
+    """Return both checkpoint name prefixes a MoE layer's experts can use: layer_name and registered path."""
     path = module_paths.get(id(layer))
     assert path is not None, f"[FT] MoE layer {type(layer).__name__} is not a module of the reloaded model"
     keys = {path.removesuffix(".routed_experts")}
@@ -254,13 +254,13 @@ def _collect_safetensors_files(
 # - per-layer (expert-stacked): "<layer>.experts.<tensor>", one key for the
 #   whole layer with the expert dimension folded into the tensor (e.g.
 #   Qwen3.5-35B-A3B's "experts.gate_up_proj"/"experts.down_proj"). The key
-#   carries no expert id, so the reload cannot pick out the dead rank's expert.
+#   carries no expert id; scale-down does not support this layout yet (TODO).
 def validate_expert_checkpoint_layout(
     model: torch.nn.Module,
     model_config: ModelConfig,
     load_config: LoadConfig,
 ) -> None:
-    """Reject expert-stacked checkpoints that the scale-down reload cannot address."""
+    """Check that the checkpoint uses the expert layout scale-down currently supports."""
     name_mapper = _get_ckpt_name_mapper(model)
     sample: str | None = None
     for file_path in _collect_safetensors_files(model_config, load_config, model):
@@ -276,7 +276,7 @@ def validate_expert_checkpoint_layout(
                     sample = name
     if sample is not None:
         raise ValueError(
-            f"[FT] scale_down cannot reload expert-stacked checkpoints: no key under "
+            f"[FT] scale_down currently only supports per-expert checkpoints: no key under "
             f"'.experts.' carries an expert id (e.g. '{sample}'). Use a full restart instead."
         )
 
