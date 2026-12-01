@@ -681,14 +681,14 @@ class AscendHixlEplbCommunicator(EplbCommunicator):
         return local_meta
 
     def set_stream(self, stream: torch.Stream | None) -> None:
+        self._stream = stream
         session = self._session
         if session is None:
-            # No engine context to restore before lazy initialization.
+            # Preserve the stream for the first lazy transfer.
             return
         # HIXL owns its streams; restore the engine's initialization context.
         session.check_usable()
         session._set_hixl_context()
-        self._stream = stream
 
     def set_consumed_event(self, event: torch.Event | None) -> None:
         """Set the recorded buffer-consumption dependency for one layer."""

@@ -185,10 +185,12 @@ def init_ascend_model_parallel(
                 else global_dp_size * global_pp_size * global_pcp_size
             )
             group_ranks = ranks_base.clone().view(reshape_dim, -1, num_head_replica)
+            # Keep the replica axis ahead of the TP-head axis when flattening.
+            group_ranks = group_ranks.permute(0, 2, 1)
             group_ranks = group_ranks.reshape(-1, group_ranks.size(-1))  # [DP_size * num_head_replica, num_head]
             alltoall_group_size = group_ranks.size(-1) // remote_tp_size
             group_ranks = group_ranks.unsqueeze(-1).view(
-                global_dp_size * global_pp_size * global_pcp_size,
+                reshape_dim,
                 num_head_replica,
                 -1,
                 alltoall_group_size,

@@ -30,9 +30,6 @@ from .updatable_graph import (
 )
 
 _acl_graph_wrappers: weakref.WeakSet[Any] = weakref.WeakSet()
-# Global graph pool handle; Elastic EP switches the pool on recompile/capture
-# to avoid allocator reference-counting issues.
-_acl_graph_pool: tuple[int, int] | None = None
 _STREAM_RESOURCE_ERROR_CODE = "207008"
 _STREAM_RESOURCE_ERROR_MARKERS = (
     "insufficient_stream_resources",
@@ -96,17 +93,13 @@ class ACLGraphWrapper:
 
     @classmethod
     def clear_all_graphs(cls) -> None:
-        global _acl_graph_pool
-        _acl_graph_pool = None
+        current_platform.reset_global_graph_pool()
         for instance in list(_acl_graph_wrappers):
             instance.clear_graphs()
 
     @classmethod
     def get_graph_pool(cls):
-        global _acl_graph_pool
-        if _acl_graph_pool is None:
-            _acl_graph_pool = current_platform.graph_pool_handle()
-        return _acl_graph_pool
+        return current_platform.get_global_graph_pool()
 
     def __init__(
         self,

@@ -15,9 +15,9 @@ from torch.distributed.distributed_c10d import BackendConfig, _world
 from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 
 
-def _register_pg(pg: ProcessGroup, backend: str) -> None:
-    """Register a stateless PG into ``_world`` (rank i maps to global rank i)."""
-    _world.pg_group_ranks[pg] = {i: i for i in range(pg.size())}
+def _register_pg(pg: ProcessGroup, backend: str, rank_map: dict[int, int]) -> None:
+    """Register a stateless PG with its real global-to-group rank mapping."""
+    _world.pg_group_ranks[pg] = rank_map
     _world.pg_map[pg] = (backend, pg.get_group_store())
     _world.pg_names[pg] = pg.group_name
     _world.pg_backend_config[pg] = str(BackendConfig(backend))
@@ -35,8 +35,9 @@ def register_stateless_coordinator_pgs(
     coordinator: StatelessGroupCoordinator,
 ) -> None:
     """Register the coordinator's gloo CPU group into ``_world``; pair with the unregister below."""
+    rank_map = {global_rank: group_rank for group_rank, global_rank in enumerate(coordinator.ranks)}
     if coordinator.cpu_group is not None:
-        _register_pg(coordinator.cpu_group, "gloo")
+        _register_pg(coordinator.cpu_group, "gloo", rank_map)
 
 
 def unregister_stateless_coordinator_pgs(
