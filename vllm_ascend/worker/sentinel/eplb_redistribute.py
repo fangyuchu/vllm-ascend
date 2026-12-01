@@ -190,11 +190,15 @@ def _get_ckpt_name_mapper(model: torch.nn.Module) -> Callable[[str], str]:
     return lambda name: mapper._map_name(name) or name
 
 
-def _layer_lookup_key(layer: torch.nn.Module, module_paths: dict[int, str]) -> str:
-    """Return the registered module path of one MoE layer as its checkpoint prefix."""
+def _layer_lookup_keys(layer: torch.nn.Module, module_paths: dict[int, str]) -> set[str]:
+    """Checkpoint key prefixes of one MoE layer: its layer_name and registered path."""
     path = module_paths.get(id(layer))
     assert path is not None, f"[FT] MoE layer {type(layer).__name__} is not a module of the reloaded model"
-    return path.removesuffix(".routed_experts")
+    keys = {path.removesuffix(".routed_experts")}
+    layer_name = getattr(getattr(layer, "routed_experts", layer), "layer_name", None)
+    if layer_name:
+        keys.add(layer_name)
+    return keys
 
 
 def _match_expert_tensor(
@@ -347,14 +351,10 @@ def reload_experts_from_disk(
     name_mapper = _get_ckpt_name_mapper(model)
     module_paths = {id(module): path for path, module in model.named_modules()}
 
-    # "<layer_key>.<expert_id>" -> (layer_idx, logical_id); accept both the layer_name and module-path keys.
+    # "<layer_key>.<expert_id>" -> (layer_idx, logical_id) for O(1) matching.
     wanted_experts: dict[str, dict[int, tuple[int, int]]] = {}
     for layer_idx, logical_id in local_slots:
-        layer_keys = {_layer_lookup_key(moe_layers[layer_idx], module_paths)}
-        layer_name = getattr(routed_layers[layer_idx], "layer_name", None)
-        if layer_name:
-            layer_keys.add(layer_name)
-        for layer_key in layer_keys:
+        for layer_key in _layer_lookup_keys(moe_layers[layer_idx], module_paths):
             wanted_experts.setdefault(layer_key, {})[logical_id] = (layer_idx, logical_id)
 
     logger.info("[FT] Reloading %d dead-rank (layer, expert) pair(s) on this rank from disk.", len(local_slots))
