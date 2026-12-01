@@ -31,6 +31,7 @@ from vllm_ascend.worker.sentinel.eplb_quant_schemes import (
 __all__ = [
     "densify_routing_tables",
     "reload_experts_from_disk",
+    "validate_expert_checkpoint_layout",
 ]
 
 # Experts are reloaded in batches; stacking a batch lets one H2D copy and one
@@ -232,6 +233,32 @@ def _collect_safetensors_files(
             f"'{model_config.model}' resolved to non-safetensors files ({sample_files})."
         )
     return sorted(f for f in files if f.endswith(".safetensors"))
+
+
+def validate_expert_checkpoint_layout(
+    model: torch.nn.Module,
+    model_config: ModelConfig,
+    load_config: LoadConfig,
+) -> None:
+    """Reject expert-stacked checkpoints that the scale-down reload cannot address."""
+    name_mapper = _get_ckpt_name_mapper(model)
+    sample: str | None = None
+    for file_path in _collect_safetensors_files(model_config, load_config, model):
+        with safe_open(file_path, framework="pt") as f:
+            for raw_name in f.keys():  # noqa: SIM118
+                name = name_mapper(raw_name)
+                _, sep, tail = name.partition(".experts.")
+                if not sep:
+                    continue
+                if tail.split(".", 1)[0].isdigit():
+                    return
+                if sample is None:
+                    sample = name
+    if sample is not None:
+        raise ValueError(
+            f"[FT] scale_down cannot reload expert-stacked checkpoints: no key under "
+            f"'.experts.' carries an expert id (e.g. '{sample}'). Use a full restart instead."
+        )
 
 
 def _collect_matching_weights(

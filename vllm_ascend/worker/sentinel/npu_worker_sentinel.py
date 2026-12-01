@@ -39,6 +39,7 @@ from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.worker.sentinel.eplb_redistribute import (
     densify_routing_tables,
     reload_experts_from_disk,
+    validate_expert_checkpoint_layout,
 )
 
 if TYPE_CHECKING:
@@ -188,7 +189,7 @@ class WorkerSentinel(GPUWorkerSentinel):
                 "[FT] scale_down is not supported with enable_fused_mc2: the "
                 "fused dispatch_ffn_combine operators take no elastic_info."
             )
-        if ascend_config.enable_mc2_hierarchy_comm:
+        if ascend_config.get_mc2_comm_alg() == "hierarchy":
             raise ValueError(
                 "[FT] scale_down (elastic_info) is mutually exclusive with mc2 hierarchy comm (comm_alg='hierarchy')."
             )
@@ -198,6 +199,11 @@ class WorkerSentinel(GPUWorkerSentinel):
                 "[FT] scale_down requires npu_moe_distribute_dispatch_v2 "
                 "(aclnn V3+); please upgrade the CANN/torch_npu version."
             )
+        validate_expert_checkpoint_layout(
+            model_runner.model,
+            self.worker.vllm_config.model_config,
+            self.worker.vllm_config.load_config,
+        )
 
     def _max_reachable_num_tokens(self) -> int:
         """Largest batch in tokens: max_num_batched_tokens or the largest graph capture size."""
