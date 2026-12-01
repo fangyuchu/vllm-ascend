@@ -74,7 +74,7 @@ class NPUCommunicator(DeviceCommunicatorBase):
             unique_name,
             global_ranks,
             global_world_size,
-            use_all2all,
+            use_all2all=use_all2all,
         )
         self.device = torch.npu.current_device()
 
