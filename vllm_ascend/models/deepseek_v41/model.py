@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import re
 import typing
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, contextmanager
@@ -17,6 +16,7 @@ from functools import partial
 from itertools import islice
 from typing import Any
 
+import regex as re
 import torch
 import vllm.envs as envs
 from torch import nn
