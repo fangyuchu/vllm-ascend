@@ -190,6 +190,13 @@ def _get_ckpt_name_mapper(model: torch.nn.Module) -> Callable[[str], str]:
     return lambda name: mapper._map_name(name) or name
 
 
+def _layer_lookup_key(layer: torch.nn.Module, module_paths: dict[int, str]) -> str:
+    """Return the registered module path of one MoE layer as its checkpoint prefix."""
+    path = module_paths.get(id(layer))
+    assert path is not None, f"[FT] MoE layer {type(layer).__name__} is not a module of the reloaded model"
+    return path.removesuffix(".routed_experts")
+
+
 def _match_expert_tensor(
     name: str,
     wanted_experts: dict[str, dict[int, tuple[int, int]]],
@@ -322,10 +329,11 @@ def reload_experts_from_disk(
 
     The tensors must end up exactly as ``process_weights_after_loading`` leaves
     them (weights transposed and cast to NZ, quant scales converted, one tensor
-    per expert slot), which ``model.load_weights`` cannot produce. ``moe_layers``
-    comes from the EPLB-registered model (the inner language model for
-    multimodal checkpoints), while ``model`` supplies the checkpoint config and
-    ``hf_to_vllm_mapper``. Returns the number of (layer, expert) pairs reloaded.
+    per expert slot), which ``model.load_weights`` cannot produce. Both ``model``
+    and ``moe_layers`` come from the EPLB-registered model (the inner language
+    model for multimodal checkpoints), so checkpoint names and the registered
+    module paths share one namespace. Returns the number of (layer, expert)
+    pairs reloaded.
     """
     if not dead_rank_experts:
         return 0
@@ -337,11 +345,13 @@ def reload_experts_from_disk(
         return 0
 
     name_mapper = _get_ckpt_name_mapper(model)
+    module_paths = {id(module): path for path, module in model.named_modules()}
 
-    # "<layer_name>.<expert_id>" -> (layer_idx, logical_id) for O(1) matching.
+    # "<layer_key>.<expert_id>" -> (layer_idx, logical_id) for O(1) matching.
     wanted_experts: dict[str, dict[int, tuple[int, int]]] = {}
     for layer_idx, logical_id in local_slots:
-        wanted_experts.setdefault(routed_layers[layer_idx].layer_name, {})[logical_id] = (layer_idx, logical_id)
+        layer_key = _layer_lookup_key(moe_layers[layer_idx], module_paths)
+        wanted_experts.setdefault(layer_key, {})[logical_id] = (layer_idx, logical_id)
 
     logger.info("[FT] Reloading %d dead-rank (layer, expert) pair(s) on this rank from disk.", len(local_slots))
     files = _collect_safetensors_files(model_config, load_config, model)

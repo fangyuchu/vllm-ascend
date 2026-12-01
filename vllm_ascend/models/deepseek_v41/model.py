@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import re
 import typing
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, contextmanager
@@ -55,7 +56,13 @@ from vllm.model_executor.models.interfaces import (
     SupportsLoRA,
     SupportsPP,
 )
-from vllm.model_executor.models.utils import PPMissingLayer, is_pp_missing_parameter, make_layers, maybe_prefix
+from vllm.model_executor.models.utils import (
+    PPMissingLayer,
+    WeightsMapper,
+    is_pp_missing_parameter,
+    make_layers,
+    maybe_prefix,
+)
 
 # Upstream #56741 normalized the V4.1 model package name.
 from vllm.models.deepseek_v41.common.engram import EngramLayout
@@ -2067,6 +2074,34 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
 class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, SupportsPP, SupportsLoRA, SupportsEagle3):
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
     model_cls = DeepseekV41Model
+
+    # Checkpoint weights use the native DSV4.1 naming (ffn/w1/w3/w2, no
+    # "model." prefix, ".scale" quant suffixes); mirrors the inline renames of
+    # ``_load_model_weights`` so the FT scale-down expert reload can match
+    # checkpoint keys against the runtime namespace.
+    hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_regex={
+            re.compile(r"^(?!model)"): "model.",
+            # Engram scales land on ``weight_scale_inv`` rather than the generic
+            # weight_scale produced by the suffix rule below.
+            re.compile(r"\.engram\.embed\.scale$"): ".engram.embed.weight_scale_inv",
+        },
+        orig_to_new_substr={
+            ".w1.": ".gate_proj.",
+            ".w2.": ".down_proj.",
+            ".w3.": ".up_proj.",
+            "embed.": "embed_tokens.",
+            ".attn.": ".self_attn.",
+            ".ffn.": ".mlp.",
+            ".ffn_norm.": ".post_attention_layernorm.",
+            ".attn_norm.": ".input_layernorm.",
+        },
+        orig_to_new_prefix={
+            "model.head.": "lm_head.",
+            "model.lm_head.": "lm_head.",
+        },
+        orig_to_new_suffix={".scale": ".weight_scale"},
+    )
 
     def close_shared_engram(self) -> None:
         reader = getattr(self.model, "_engram_remote_reader", None)

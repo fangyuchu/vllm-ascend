@@ -200,7 +200,7 @@ class WorkerSentinel(GPUWorkerSentinel):
                 "(aclnn V3+); please upgrade the CANN/torch_npu version."
             )
         validate_expert_checkpoint_layout(
-            model_runner.model,
+            self._eplb_model_state().model,
             self.worker.vllm_config.model_config,
             self.worker.vllm_config.load_config,
         )
@@ -246,11 +246,11 @@ class WorkerSentinel(GPUWorkerSentinel):
         model (main model and drafter) is redistributed against its own
         placement and reloaded from its own checkpoint.
         """
-        model_runner = self.worker.model_runner
         vllm_config = self.worker.vllm_config
 
+        eplb_model_state = self._eplb_model_state()
         models: list[tuple[torch.nn.Module, EplbModelState, ModelConfig, LoadConfig]] = [
-            (model_runner.model, self._eplb_model_state(), vllm_config.model_config, vllm_config.load_config)
+            (eplb_model_state.model, eplb_model_state, vllm_config.model_config, vllm_config.load_config)
         ]
         drafter = self._find_eplb_drafter()
         if drafter is not None:
@@ -263,7 +263,7 @@ class WorkerSentinel(GPUWorkerSentinel):
                     f"target's ({target_ep_size}); otherwise expert weights are reloaded into the "
                     f"wrong physical slots."
                 )
-            models.append(drafter)
+            models.append((drafter[1].model, drafter[1], drafter[2], drafter[3]))
 
         for model, model_state, model_config, load_config in models:
             self._redistribute_model(model, model_state, model_config, load_config, dead_ep_ranks)
