@@ -246,6 +246,15 @@ def _collect_safetensors_files(
     return sorted(f for f in files if f.endswith(".safetensors"))
 
 
+# Expert checkpoints come in two layouts, told apart by what follows
+# ".experts." in a weight name:
+# - per-expert: "<layer>.experts.<expert_id>.<tensor>", one key per expert
+#   (e.g. "model.layers.3.mlp.experts.17.gate_proj.weight"). The reload can
+#   address one expert by name, so this layout is supported.
+# - per-layer (expert-stacked): "<layer>.experts.<tensor>", one key for the
+#   whole layer with the expert dimension folded into the tensor (e.g.
+#   Qwen3.5-35B-A3B's "experts.gate_up_proj"/"experts.down_proj"). The key
+#   carries no expert id, so the reload cannot pick out the dead rank's expert.
 def validate_expert_checkpoint_layout(
     model: torch.nn.Module,
     model_config: ModelConfig,
