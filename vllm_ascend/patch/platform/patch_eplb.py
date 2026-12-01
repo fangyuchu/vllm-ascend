@@ -229,6 +229,12 @@ def resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config) -> Any
     auto_selected = bool(getattr(eplb_config, _AUTO_SELECTED_ATTRIBUTE, False))
     if eplb_config.communicator is not None and not auto_selected:
         return ascend_eplb_config.stair_config
+    if parallel_config.enable_elastic_ep:
+        # The consensus all_reduce hangs Elastic EP scale-up
+        _clear_auto_selected(eplb_config)
+        if eplb_config.communicator is None:
+            eplb_config.communicator = "torch_gloo"
+        return ascend_eplb_config.stair_config
     _clear_auto_selected(eplb_config)
     binding = _group_hixl_binding_consensus()
     if binding in ("official", "ctypes"):

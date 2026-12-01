@@ -327,9 +327,6 @@ class NPUWorker(GPUWorker):
     def save_tensorized_model(self, tensorizer_config: "TensorizerConfig") -> None:
         raise NotImplementedError("GPUWorker.save_tensorized_model is not validated on Ascend.")
 
-    def elastic_ep_execute(self, execute_method: str, *args, **kwargs):
-        raise NotImplementedError("GPUWorker.elastic_ep_execute is not validated on Ascend.")
-
     def start_draft_weight_update(self) -> None:
         raise NotImplementedError("GPUWorker.start_draft_weight_update is not validated on Ascend.")
 
