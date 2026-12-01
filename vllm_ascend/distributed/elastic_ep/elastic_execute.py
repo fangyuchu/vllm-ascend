@@ -289,9 +289,13 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         if isinstance(retired, AscendHixlEplbCommunicator):
             retired._close()
 
-    def commit_scale_up(self, is_existing_worker: bool) -> None:
-        # Deregister HIXL segments before the switch frees the registered weights.
+    def broadcast_expert_mapping(self) -> None:
+        super().broadcast_expert_mapping()
         self._close_hixl_communicator()
+
+    def commit_scale_up(self, is_existing_worker: bool) -> None:
+        if not is_existing_worker:
+            self._close_hixl_communicator()
         super().commit_scale_up(is_existing_worker)
 
     def commit_scale_down(self, new_dp_size: int, removing: bool) -> None:
