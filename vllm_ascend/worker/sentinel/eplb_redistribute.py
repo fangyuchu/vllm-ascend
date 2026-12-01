@@ -347,11 +347,15 @@ def reload_experts_from_disk(
     name_mapper = _get_ckpt_name_mapper(model)
     module_paths = {id(module): path for path, module in model.named_modules()}
 
-    # "<layer_key>.<expert_id>" -> (layer_idx, logical_id) for O(1) matching.
+    # "<layer_key>.<expert_id>" -> (layer_idx, logical_id); accept both the layer_name and module-path keys.
     wanted_experts: dict[str, dict[int, tuple[int, int]]] = {}
     for layer_idx, logical_id in local_slots:
-        layer_key = _layer_lookup_key(moe_layers[layer_idx], module_paths)
-        wanted_experts.setdefault(layer_key, {})[logical_id] = (layer_idx, logical_id)
+        layer_keys = {_layer_lookup_key(moe_layers[layer_idx], module_paths)}
+        layer_name = getattr(routed_layers[layer_idx], "layer_name", None)
+        if layer_name:
+            layer_keys.add(layer_name)
+        for layer_key in layer_keys:
+            wanted_experts.setdefault(layer_key, {})[logical_id] = (layer_idx, logical_id)
 
     logger.info("[FT] Reloading %d dead-rank (layer, expert) pair(s) on this rank from disk.", len(local_slots))
     files = _collect_safetensors_files(model_config, load_config, model)
@@ -360,7 +364,7 @@ def reload_experts_from_disk(
     unmatched = [layer_expert for layer_expert in local_slots if layer_expert not in expert_weights]
     if unmatched:
         raise RuntimeError(
-            f"[FT] {len(unmatched)} (layer, expert) pair(s) had no matching "
+            f"[FT] {type(model).__name__}: {len(unmatched)} (layer, expert) pair(s) had no matching "
             f"checkpoint weight, e.g. {unmatched[:5]}. The model's expert "
             "weights likely use checkpoint names that do not follow "
             "'<layer_name>.<expert_id>.' (e.g. fused experts), or the "
