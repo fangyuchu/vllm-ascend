@@ -191,21 +191,15 @@ def _get_ckpt_name_mapper(model: torch.nn.Module) -> Callable[[str], str]:
 
 
 def _layer_lookup_keys(layer: torch.nn.Module, module_paths: dict[int, str]) -> set[str]:
-    """Return the checkpoint name prefixes a MoE layer's experts can appear under.
+    """Build lookup keys to find this MoE layer's expert weights in a checkpoint.
 
-    Checkpoint expert keys are ``<prefix>.<expert_id>.<tensor>`` after the
-    model's ``hf_to_vllm_mapper``, but the prefix differs by how the layer was
-    built:
-    - constructor prefix (``RoutedExperts.layer_name``): draft models such as
-      DSpark/MTP register a layer under ``model.layers.<idx>`` but build it
-      with ``model.mtp.<N>``, and the mapper emits the constructor prefix;
-    - registered module path (``named_modules()``): multimodal inner language
-      models are built with a ``language_model.`` wrapper prefix, while their
-      mapper emits inner-relative ``model.layers.<idx>`` names.
+    Checkpoint names and module paths may differ for the same MoE layer.
+    Draft models may use ``model.mtp.N`` in checkpoint names but
+    ``model.layers.N`` in module paths. Multimodal models may add
+    ``language_model.`` only to the constructor prefix.
 
-    The two coincide for ordinary text models. Return both so checkpoint keys
-    in either namespace match the same layer; ``routed_experts`` children fold
-    onto their owning module's path.
+    Return both prefixes, e.g.
+    ``{"model.mtp.0.mlp.experts", "model.layers.43.mlp.experts"}``.
     """
     path = module_paths.get(id(layer))
     assert path is not None, f"[FT] MoE layer {type(layer).__name__} is not a module of the reloaded model"
