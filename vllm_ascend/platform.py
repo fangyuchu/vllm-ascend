@@ -1371,16 +1371,7 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
         raise ValueError("Static EPLB requires additional_config.eplb_config.expert_placement_path.")
     if vllm_config.parallel_config.enable_eplb:
         upstream_eplb_config = vllm_config.parallel_config.eplb_config
-        if vllm_config.parallel_config.enable_elastic_ep:
-            if upstream_eplb_config.use_async:
-                raise ValueError("Async EPLB is not supported with elastic EP on Ascend.")
-            if upstream_eplb_config.communicator not in (None, "pynccl"):
-                raise ValueError(
-                    "Elastic EP on Ascend requires the pynccl communicator "
-                    f"(PyHccl-backed), but got {upstream_eplb_config.communicator!r}."
-                )
-            upstream_eplb_config.communicator = "pynccl"
-        elif mode == "static":
+        if mode == "static":
             vllm_config.parallel_config.eplb_config.__dict__.pop("_vllm_ascend_eplb_auto_selected", None)
             load_format = getattr(getattr(vllm_config, "load_config", None), "load_format", None)
             if load_format in ("sharded_state", "runai_streamer_sharded", "tensorizer", "ipc_cache", "bigtensorloader"):
@@ -1399,7 +1390,6 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
                     "action: forcing asynchronous EPLB."
                 )
                 upstream_eplb_config.use_async = True
-                upstream_eplb_config.communicator = "torch_gloo"
 
 
 def _validate_direct_reload_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
