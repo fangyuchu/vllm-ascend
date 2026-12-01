@@ -1036,6 +1036,7 @@ class AscendConfig:
 
         self._validate_mc2_comm_alg(vc)
         self._validate_megamoe_shared_expert_fusion(vc)
+        self._validate_elastic_ep(vc)
 
         # mega_moe_max_tokens range (0 = let the MegaMoe operator auto-compute)
         if self.mega_moe_max_tokens < 0:
@@ -1145,18 +1146,18 @@ class AscendConfig:
 
     def _validate_elastic_ep(self, vllm_config: VllmConfig) -> None:
         parallel_config = vllm_config.parallel_config
-        if parallel_config.enable_elastic_ep:
-            from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+        if not parallel_config.enable_elastic_ep:
+            return
+        from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
-            if get_ascend_device_type() != AscendDeviceType.A3:
-                raise ValueError("Elastic EP is only supported on A3.")
+        if get_ascend_device_type() != AscendDeviceType.A3:
+            raise ValueError("Elastic EP is only supported on A3.")
 
-            if self.eplb_config.dynamic_eplb:
-                raise RuntimeError(
-                    "Elastic EP with dynamic_eplb=True is temporarily unsupported. "
-                    "Set dynamic_eplb=False in eplb_config to use Elastic EP."
-                    "Or use EPLB in ModelRunnerV2 instead."
-                )
+        if parallel_config.prefill_context_parallel_size > 1:
+            raise ValueError(
+                "Elastic EP is not supported with prefill context parallelism "
+                f"(prefill_context_parallel_size={parallel_config.prefill_context_parallel_size})."
+            )
 
     def _validate_sparse_packed_kv_offload_compatibility(self, is_hif8_c8_kv_quant) -> None:
         if self.sparse_kv_offload_config.enabled and (self.uses_packed_sfa_main_cache or is_hif8_c8_kv_quant):
