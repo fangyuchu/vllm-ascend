@@ -30,8 +30,8 @@ from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.models.common.ops.sequence_parallel import sp_padding_mask, sp_shard
+from vllm_ascend.models.deepseek_v4.mapper import make_deepseek_v4_weights_mapper
 from vllm_ascend.models.deepseek_v4.model import (
-    AscendDeepseekV4ForCausalLM,
     DeepseekV2MixtureOfExperts,
     DeepseekV4DecoderLayer,
     DeepseekV4MoE,
@@ -236,8 +236,15 @@ class DeepSeekMultiTokenPredictor(nn.Module):
 
 @support_torch_compile
 class DeepSeekV4MTP(nn.Module, SupportsPP, DeepseekV2MixtureOfExperts):
-    # Quantization lookup and FT reload use the target's checkpoint-name mapping.
-    hf_to_vllm_mapper = AscendDeepseekV4ForCausalLM.hf_to_vllm_mapper
+    # Draft-specific checkpoint renames on top of the shared DeepSeek-V4 rules.
+    hf_to_vllm_mapper = make_deepseek_v4_weights_mapper(
+        {
+            ".head.": ".shared_head.head.",
+            ".norm.": ".shared_head.norm.",
+            ".emb.tok_emb.": ".embed_tokens.",
+            ".gate.bias": ".gate.e_score_correction_bias",
+        }
+    )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -341,20 +348,8 @@ class DeepSeekV4MTP(nn.Module, SupportsPP, DeepseekV2MixtureOfExperts):
             else:
                 name = name.replace("mtp.0.", "model.layers.0.mtp_block.")
 
-            if ".head." in name:
-                name = name.replace(".head.", ".shared_head.head.")
-
-            if ".norm." in name:
-                name = name.replace(".norm.", ".shared_head.norm.")
-
-            if ".emb.tok_emb." in name:
-                name = name.replace(".emb.tok_emb.", ".embed_tokens.")
-
-            if ".gate.bias" in name:
-                name = name.replace(".gate.bias", ".gate.e_score_correction_bias")
-
-            # The remaining checkpoint renames (w1/w3/w2, attn/ffn/norm, .scale)
-            # are shared with the main model.
+            # The remaining checkpoint renames (w1/w3/w2, attn/ffn, norm,
+            # .scale, head/norm/emb/gate.bias) live in this drafter's mapper.
             mapped_name = self.hf_to_vllm_mapper._map_name(name)
             if mapped_name is None:
                 continue

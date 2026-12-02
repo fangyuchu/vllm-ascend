@@ -34,7 +34,6 @@ import typing
 from collections.abc import Callable, Iterable
 from itertools import islice
 
-import regex as re
 import torch
 import vllm.envs as envs
 from torch import nn
@@ -78,7 +77,6 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.model_executor.models.utils import (
     PPMissingLayer,
-    WeightsMapper,
     is_pp_missing_parameter,
     make_layers,
     maybe_prefix,
@@ -100,6 +98,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
 )
 from vllm_ascend.models.deepseek_v4.compressor import Compressor
 from vllm_ascend.models.deepseek_v4.indexer import DeepseekV4Indexer
+from vllm_ascend.models.deepseek_v4.mapper import make_deepseek_v4_weights_mapper
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
@@ -1068,24 +1067,7 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
     }
     model_cls = DeepseekV4Model
 
-    hf_to_vllm_mapper = WeightsMapper(
-        orig_to_new_regex={re.compile(r"^(?!model)"): "model."},
-        orig_to_new_substr={
-            ".w1.": ".gate_proj.",
-            ".w2.": ".down_proj.",
-            ".w3.": ".up_proj.",
-            "embed.": "embed_tokens.",
-            ".attn.": ".self_attn.",
-            ".ffn.": ".mlp.",
-            ".ffn_norm.": ".post_attention_layernorm.",
-            ".attn_norm.": ".input_layernorm.",
-        },
-        orig_to_new_prefix={
-            "model.head.": "lm_head.",
-            "model.lm_head.": "lm_head.",
-        },
-        orig_to_new_suffix={".scale": ".weight_scale"},
-    )
+    hf_to_vllm_mapper = make_deepseek_v4_weights_mapper()
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()

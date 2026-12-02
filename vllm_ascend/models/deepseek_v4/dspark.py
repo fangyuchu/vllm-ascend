@@ -44,8 +44,8 @@ from vllm.platforms import current_platform
 
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.models.common.ops.sequence_parallel import sp_padding_mask, sp_shard
+from vllm_ascend.models.deepseek_v4.mapper import make_deepseek_v4_weights_mapper
 from vllm_ascend.models.deepseek_v4.model import (
-    AscendDeepseekV4ForCausalLM,
     DeepseekV2MixtureOfExperts,
     DeepseekV4DecoderLayer,
     DeepseekV4MoE,
@@ -403,9 +403,9 @@ class DeepseekV4DSparkModel(nn.Module):
 @support_torch_compile
 class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, SupportsEagle3):
     draft_id_to_target_id = None
-    # Quantization lookup and FT reload use the same checkpoint-name mapping,
+    # Draft-specific checkpoint renames on top of the shared DeepSeek-V4 rules,
     # e.g. mtp.0.ffn.experts.7.w1.weight -> model.mtp.0.mlp.experts.7.gate_proj.weight.
-    hf_to_vllm_mapper = AscendDeepseekV4ForCausalLM.hf_to_vllm_mapper
+    hf_to_vllm_mapper = make_deepseek_v4_weights_mapper({".gate.bias": ".gate.e_score_correction_bias"})
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -684,9 +684,6 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
             layer_idx = first_layer_idx + stage
         name = f"model.layers.{layer_idx}.{rest}"
 
-        if ".gate.bias" in name:
-            name = name.replace(".gate.bias", ".gate.e_score_correction_bias")
-
-        # The remaining checkpoint renames (w1/w3/w2, attn/ffn/norm) are
-        # shared with the main model.
+        # The remaining checkpoint renames (w1/w3/w2, attn/ffn, norm, .scale,
+        # .gate.bias) live in this drafter's mapper.
         return self.hf_to_vllm_mapper._map_name(name)
