@@ -24,14 +24,14 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader, maybe_remap_kv_scale_name
 from vllm.model_executor.models.interfaces import SupportsPP
-from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix
+from vllm.model_executor.models.utils import PPMissingLayer, WeightsMapper, maybe_prefix
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.models.common.ops.sequence_parallel import sp_padding_mask, sp_shard
-from vllm_ascend.models.deepseek_v4.mapper import make_deepseek_v4_weights_mapper
 from vllm_ascend.models.deepseek_v4.model import (
+    AscendDeepseekV4ForCausalLM,
     DeepseekV2MixtureOfExperts,
     DeepseekV4DecoderLayer,
     DeepseekV4MoE,
@@ -236,9 +236,9 @@ class DeepSeekMultiTokenPredictor(nn.Module):
 
 @support_torch_compile
 class DeepSeekV4MTP(nn.Module, SupportsPP, DeepseekV2MixtureOfExperts):
-    # Draft-specific checkpoint renames on top of the shared DeepSeek-V4 rules.
-    hf_to_vllm_mapper = make_deepseek_v4_weights_mapper(
-        {
+    # Extend the target's checkpoint mapping with the MTP-specific renames.
+    hf_to_vllm_mapper = AscendDeepseekV4ForCausalLM.hf_to_vllm_mapper | WeightsMapper(
+        orig_to_new_substr={
             ".head.": ".shared_head.head.",
             ".norm.": ".shared_head.norm.",
             ".emb.tok_emb.": ".embed_tokens.",

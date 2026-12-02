@@ -39,13 +39,13 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSparkMarkovHead
-from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix, process_eagle_weight
+from vllm.model_executor.models.utils import PPMissingLayer, WeightsMapper, maybe_prefix, process_eagle_weight
 from vllm.platforms import current_platform
 
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.models.common.ops.sequence_parallel import sp_padding_mask, sp_shard
-from vllm_ascend.models.deepseek_v4.mapper import make_deepseek_v4_weights_mapper
 from vllm_ascend.models.deepseek_v4.model import (
+    AscendDeepseekV4ForCausalLM,
     DeepseekV2MixtureOfExperts,
     DeepseekV4DecoderLayer,
     DeepseekV4MoE,
@@ -403,9 +403,11 @@ class DeepseekV4DSparkModel(nn.Module):
 @support_torch_compile
 class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, SupportsEagle3):
     draft_id_to_target_id = None
-    # Draft-specific checkpoint renames on top of the shared DeepSeek-V4 rules,
+    # Extend the target's checkpoint mapping with the DSpark-specific rename,
     # e.g. mtp.0.ffn.experts.7.w1.weight -> model.mtp.0.mlp.experts.7.gate_proj.weight.
-    hf_to_vllm_mapper = make_deepseek_v4_weights_mapper({".gate.bias": ".gate.e_score_correction_bias"})
+    hf_to_vllm_mapper = AscendDeepseekV4ForCausalLM.hf_to_vllm_mapper | WeightsMapper(
+        orig_to_new_substr={".gate.bias": ".gate.e_score_correction_bias"}
+    )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
