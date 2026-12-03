@@ -32,6 +32,7 @@ from vllm_ascend.distributed.elastic_ep.standby_state import (
     pop_ascend_standby_groups,
 )
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator
+from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 from vllm_ascend.distributed.parallel_state import (
     GroupCoordinator,
     _replace_ascend_active_groups,
@@ -249,12 +250,6 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         if retired_mc2 is not None:
             retired_mc2.destroy()
 
-    def _get_eplb_expert_load(self, eplb_model_state) -> torch.Tensor:
-        # The reconfigured active view, not the maximum-capacity buffer, so
-        # set_layer_state derives the per-layer local expert range from the
-        # active slot count.
-        return eplb_model_state.expert_load_pass
-
     def switch_and_prepare(self) -> tuple[GroupCoordinator | None, ...]:
         retired_groups = super().switch_and_prepare()
         # Swap in the MC2 standby group; dp_size/dp_rank are read-only V2
@@ -266,6 +261,9 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
             module.moe_config.dp_group = get_dp_group()
             module.moe_config.ep_group = get_ep_group()
             module.moe_config.mc2_group = get_mc2_group()
+            layer_state = module.eplb_state
+            if isinstance(layer_state, AscendEplbLayerState):
+                layer_state.set_local_expert_count(module.moe_config.num_local_experts)
         self._setup_moe_comm_and_quant_method()
         if retired_mc2 is not None:
             # Hand off to the executor's async cleanup thread.
