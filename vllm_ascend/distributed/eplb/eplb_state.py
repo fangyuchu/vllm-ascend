@@ -119,7 +119,11 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
         num_physical_experts = expert_load_view.shape[-1]
         if num_physical_experts % ep_group.world_size:
             raise ValueError("The number of physical experts must be divisible by EP size")
-        self.local_expert_count = num_physical_experts // ep_group.world_size
+        self.set_local_expert_count(num_physical_experts // ep_group.world_size)
+
+    def set_local_expert_count(self, local_expert_count: int) -> None:
+        ep_group = get_ep_group()
+        self.local_expert_count = local_expert_count
         self.local_expert_start = ep_group.rank_in_group * self.local_expert_count
 
     def set_layer_state(
@@ -135,7 +139,6 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
             logical_to_physical_map,
             logical_replica_count,
         )
-        self._set_local_expert_range(expert_load_view)
         self.refresh_expert_replica_routing_table()
 
     def record_load(
@@ -536,15 +539,17 @@ class AscendEplbState(_eplb_state.EplbState):
 
     def _propagate_shared_tensors(self, model, num_unpadded_tokens_tensors) -> None:
         super()._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
-        if get_current_hardware_profile().moe_comm_policy is not MoECommPolicy.CAPACITY_AND_WORLD_SIZE:
-            return
-        if self.should_record_tensor is None:
-            return
-        if self.allgather_record_tensor is None:
+        update_allgather = (
+            get_current_hardware_profile().moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE
+            and self.should_record_tensor is not None
+        )
+        if update_allgather and self.allgather_record_tensor is None:
             self.allgather_record_tensor = torch.full((), -1, dtype=torch.int32, device=self.device)
         for layer in model.moe_layers:
             if isinstance(layer.eplb_state, AscendEplbLayerState):
-                layer.eplb_state.allgather_record_tensor = self.allgather_record_tensor
+                layer.eplb_state.set_local_expert_count(model.num_local_physical_experts)
+                if update_allgather:
+                    layer.eplb_state.allgather_record_tensor = self.allgather_record_tensor
 
     def wait_for_rearrangement(self, stream) -> bool:
         """Allow an idle worker to stop without recording a fake device event."""
