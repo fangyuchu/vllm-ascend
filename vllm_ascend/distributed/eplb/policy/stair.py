@@ -224,8 +224,14 @@ class StairEplbPolicy(AbstractEplbPolicy):
             raise ValueError("STAIR requires the current expert placement")
 
         current_map = old_global_expert_indices.cpu()
-        if current_map.ndim != 2 or current_map.shape[1] != num_replicas:
+        if current_map.ndim != 2 or current_map.shape[1] < num_replicas:
             raise ValueError("current expert placement must be [layers, num_replicas]")
+        if current_map.shape[1] > num_replicas:
+            # Scale-down still carries the old topology's trailing slots.
+            slots_per_rank = num_replicas // num_ranks
+            if current_map.shape[1] % slots_per_rank or current_map.shape[1] // slots_per_rank <= num_ranks:
+                raise ValueError("current expert placement does not match the scaled-down rank capacity")
+            current_map = current_map[:, :num_replicas]
         if isinstance(weight, PreparedLoadStats):
             if weight.values.device.type != "cpu" or weight.sample_counts is None:
                 raise ValueError("prepared STAIR statistics require CPU values and sample counts")
@@ -253,7 +259,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
             if len(np.unique(node_ids)) != num_nodes:
                 raise ValueError("num_nodes must match the distinct rank_node_ids")
         cpu_group = get_eplb_group().cpu_group
-        if cpu_group.size() != num_ranks:
+        if cpu_group.size() < num_ranks:
             raise RuntimeError("STAIR topology does not match the stage-local EPLB group")
 
         plan = self.plan_sharded_rebalance(
@@ -336,11 +342,13 @@ class StairEplbPolicy(AbstractEplbPolicy):
             raise ValueError("rank_expert_ids must be an integer [ranks, slots] array")
         if num_experts < 1:
             raise ValueError("num_experts must be positive")
-        if np.any(placement < 0) or np.any(placement >= num_experts):
+        valid = placement[placement >= 0]
+        if np.any(valid >= num_experts):
             raise ValueError("rank_expert_ids contains an out-of-range expert")
         placement = placement.astype(np.int64, copy=False)
-        replica_counts = np.bincount(placement.ravel(), minlength=num_experts)
-        if np.any(replica_counts == 0) or any(len(set(rank)) != len(rank) for rank in placement.tolist()):
+        replica_counts = np.bincount(valid.astype(np.int64, copy=False), minlength=num_experts)
+        populated = [rank_experts[rank_experts >= 0].tolist() for rank_experts in placement]
+        if np.any(replica_counts == 0) or any(len(set(rank)) != len(rank) for rank in populated):
             raise ValueError("rank_expert_ids must cover every expert without rank-local duplicates")
         return replica_counts
 
@@ -359,14 +367,22 @@ class StairEplbPolicy(AbstractEplbPolicy):
         placement = np.asarray(rank_expert_ids)
         replica_counts = cls.placement_replica_counts(placement, values.shape[1])
         rank_loads = np.stack(
-            [np.sum(values[:, rank_experts] / replica_counts[rank_experts], axis=1) for rank_experts in placement],
+            [
+                np.sum(
+                    values[:, rank_experts[rank_experts >= 0]] / replica_counts[rank_experts[rank_experts >= 0]],
+                    axis=1,
+                )
+                for rank_experts in placement
+            ],
             axis=1,
         )
         sample_total_loads = rank_loads.sum(axis=1)
         imbalance_ratios = np.ones(values.shape[0], dtype=np.float64)
         nonzero_load_samples = sample_total_loads > 0
-        imbalance_ratios[nonzero_load_samples] = rank_loads[nonzero_load_samples].max(axis=1) / (
-            sample_total_loads[nonzero_load_samples] / placement.shape[0]
+        imbalance_ratios[nonzero_load_samples] = np.maximum(
+            rank_loads[nonzero_load_samples].max(axis=1)
+            / (sample_total_loads[nonzero_load_samples] / placement.shape[0]),
+            1.0,
         )
         imbalance_order = np.argsort(imbalance_ratios, kind="stable")
         cumulative_sample_counts = np.cumsum(counts[imbalance_order])
@@ -608,12 +624,18 @@ class StairEplbPolicy(AbstractEplbPolicy):
         budget_radius: int,
         beam_size: int,
     ) -> list[np.ndarray]:
-        """Move current replica counts toward FlashTree candidates."""
+        """Move current replica counts toward FlashTree candidates.
+
+        Elastic EP expansion starts with empty (-1) slots, so free capacity is
+        allocated as new replicas before the beam candidate can reach full
+        rank capacity.
+        """
         current = cls.placement_replica_counts(current_placement, len(risks))
+        total_slots = current_placement.size
         score = lambda replicas: float(np.max(risks / replicas))
         targets = cls.replica_candidates(
             risks,
-            current_placement.size,
+            total_slots,
             num_ranks,
             num_stages=num_stages,
             budget_radius=budget_radius,
@@ -625,18 +647,32 @@ class StairEplbPolicy(AbstractEplbPolicy):
             candidate = current.copy()
             for _ in range(max_replica_changes):
                 receivers = np.flatnonzero(candidate < target)
-                donors = np.flatnonzero(candidate > target)
-                if not receivers.size or not donors.size:
+                if not receivers.size:
                     break
-                receiver = min(receivers, key=lambda expert: (-risks[expert] / candidate[expert], expert))
-                donor = min(donors, key=lambda expert: (risks[expert] / (candidate[expert] - 1), expert))
-                candidate = candidate.copy()
-                candidate[receiver] += 1
-                candidate[donor] -= 1
+                free_slots = total_slots - int(candidate.sum())
+                donors = np.flatnonzero(candidate > target)
+                if donors.size:
+                    receiver = min(receivers, key=lambda expert: (-risks[expert] / candidate[expert], expert))
+                    donor = min(donors, key=lambda expert: (risks[expert] / (candidate[expert] - 1), expert))
+                    candidate = candidate.copy()
+                    candidate[receiver] += 1
+                    candidate[donor] -= 1
+                elif free_slots > 0:
+                    receiver = min(receivers, key=lambda expert: (-risks[expert] / candidate[expert], expert))
+                    candidate = candidate.copy()
+                    candidate[receiver] += 1
+                else:
+                    break
                 candidates[tuple(candidate)] = candidate
-        ordered = sorted(candidates.values(), key=lambda replicas: (score(replicas), tuple(replicas)))
+            if int(candidate.sum()) != total_slots:
+                candidate = target.copy()
+                candidates[tuple(candidate)] = candidate
+        ordered = sorted(
+            (candidate for candidate in candidates.values() if int(candidate.sum()) == total_slots),
+            key=lambda replicas: (score(replicas), tuple(replicas)),
+        )
         selected = ordered[:beam_size]
-        if not any(np.array_equal(candidate, current) for candidate in selected):
+        if int(current.sum()) == total_slots and not any(np.array_equal(candidate, current) for candidate in selected):
             selected[-1] = current
         return selected
 
@@ -845,7 +881,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
         """Keep retained experts in their slots and fill gaps by expert ID."""
         aligned = np.full_like(target_placement, -1)
         for rank_id, target_experts in enumerate(target_placement):
-            target_set = set(map(int, target_experts))
+            target_set = {int(expert) for expert in target_experts if expert >= 0}
             retained_experts = set()
             for slot, expert in enumerate(current_placement[rank_id]):
                 if int(expert) in target_set:
@@ -866,6 +902,9 @@ class StairEplbPolicy(AbstractEplbPolicy):
         source_slot_ids = np.empty_like(target_placement)
         for dst_rank, target_experts in enumerate(target_placement):
             for dst_slot, expert in enumerate(target_experts):
+                if expert < 0:
+                    source_slot_ids[dst_rank, dst_slot] = -1
+                    continue
                 src_rank = source_rank_ids[dst_rank, dst_slot]
                 source_slots = np.flatnonzero(current_placement[src_rank] == expert)
                 assert source_slots.size == 1
@@ -970,7 +1009,11 @@ class StairEplbPolicy(AbstractEplbPolicy):
             for dst_rank in range(num_ranks)
         ]
         current_has_expert = np.zeros((num_ranks, num_experts), dtype=bool)
-        current_has_expert[np.arange(num_ranks)[:, None], current_placement] = True
+        valid_slots = current_placement >= 0
+        current_has_expert[
+            np.broadcast_to(np.arange(num_ranks)[:, None], current_placement.shape)[valid_slots],
+            current_placement[valid_slots],
+        ] = True
         placed_has_expert = np.zeros((num_ranks, num_experts), dtype=bool)
         incoming_demands: list[tuple[int, int]] = []
         incoming_counts = np.zeros(num_ranks, dtype=np.int64)
@@ -1477,11 +1520,14 @@ class StairEplbPolicy(AbstractEplbPolicy):
         ratios = ratios.astype(np.float64, copy=False)
         if np.any(~np.isnan(ratios) & (~np.isfinite(ratios) | (ratios < 1))):
             raise ValueError("predicted mean ratios must be NaN or finite values no smaller than one")
+        valid_targets = target >= 0
+        valid_source_ranks = source_ranks[valid_targets]
+        valid_source_slots = source_slots[valid_targets]
         if (
-            np.any(source_ranks < 0)
-            or np.any(source_ranks >= current.shape[1])
-            or np.any(source_slots < 0)
-            or np.any(source_slots >= current.shape[2])
+            np.any(valid_source_ranks < 0)
+            or np.any(valid_source_ranks >= current.shape[1])
+            or np.any(valid_source_slots < 0)
+            or np.any(valid_source_slots >= current.shape[2])
         ):
             raise ValueError("STAIR plan contains an out-of-range source coordinate")
 
@@ -1501,6 +1547,8 @@ class StairEplbPolicy(AbstractEplbPolicy):
             for dst_rank, target_experts in enumerate(target_layer):
                 current_slots = {int(expert): slot for slot, expert in enumerate(current_layer[dst_rank])}
                 for dst_slot, expert in enumerate(target_experts):
+                    if expert < 0:
+                        continue
                     src_rank = int(source_ranks[layer_id, dst_rank, dst_slot])
                     src_slot = int(source_slots[layer_id, dst_rank, dst_slot])
                     if current_layer[src_rank, src_slot] != expert:
