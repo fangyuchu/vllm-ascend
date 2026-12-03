@@ -3,7 +3,7 @@ from __future__ import annotations
 import inspect
 import threading
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import numpy.typing as npt
@@ -129,6 +129,16 @@ class GlobalTE:
                     self.transfer_engine = engine
         return self.transfer_engine
 
+    def release_for_device_restart(self, engine: Any) -> None:
+        """Drop the exclusive Decode engine and keep its physical registration list for restart."""
+        with self.transfer_engine_lock, self.register_buffer_lock:
+            if engine is None or self.transfer_engine is not engine or not self.registered_buffers:
+                raise RuntimeError("Expected the registered Mooncake Decode engine before device restart")
+            self.transfer_engine = None
+            self._unregistered_ptrs.update(ptr for ptr, _ in self.registered_buffers)
+            self._initialization_attempted = False
+            self.supports_write_arrays = self.supports_read_arrays = False
+
     def register_buffer(self, ptrs: list[int], sizes: list[int]):
         with self.register_buffer_lock:
             assert self.transfer_engine is not None, "Transfer engine must be initialized"
@@ -186,3 +196,30 @@ class GlobalTE:
 
 
 global_te = GlobalTE()
+
+
+def prepare_kv_transport_for_uce(worker, timeout_seconds: float) -> Callable[[], None] | Literal[False] | None:
+    """Return a Decode transport restorer, None for local KV, or False for unsupported transports."""
+    config = worker.vllm_config
+    if config.ec_transfer_config is not None and config.ec_transfer_config.is_ec_transfer_instance:
+        return False
+    transfer = config.kv_transfer_config
+    if transfer is None or not transfer.is_kv_transfer_instance:
+        return None
+    # A pooled connector can keep another native handle to the same engine.
+    if transfer.kv_connector != "MooncakeHybridConnector" or transfer.kv_role != "kv_consumer":
+        return False
+    runner_connector = worker.model_runner.kv_connector
+    owner = runner_connector
+    # An interrupted dummy run can clear the global group. The V2 runner
+    # still owns its connector through any Mamba/C8 wrappers.
+    while hasattr(owner, "_connector"):
+        owner = owner._connector
+    transport = owner.kv_connector.connector_worker
+    transport.prepare_device_restart(timeout_seconds)
+
+    def restore() -> None:
+        transport.restore_after_device_restart()
+        runner_connector.set_disabled(False)
+
+    return restore

@@ -45,6 +45,10 @@ def _run_engine_core_patch_func(*args, dp_rank: int = 0, local_dp_rank: int = 0,
     init_ascend_config(vllm_config)
 
     _patch_dp_engine_core_proc(vllm_config, dp_rank)
+    if vllm_config.parallel_config.enable_fault_tolerance:
+        from vllm_ascend.core.uce_recovery import AscendEngineCoreSentinel
+
+        _engine_core_mod.EngineCoreSentinel = AscendEngineCoreSentinel
 
     return _OriginalRunEngineCore(*args, dp_rank=dp_rank, local_dp_rank=local_dp_rank, **kwargs)
 

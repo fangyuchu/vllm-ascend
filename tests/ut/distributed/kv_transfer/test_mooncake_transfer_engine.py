@@ -86,6 +86,48 @@ class TestGlobalTE(unittest.TestCase):
             factory.assert_called_once_with()
             engine.initialize.assert_called_once_with("localhost", "P2PHANDSHAKE", "ascend", "")
 
+    def test_device_restart_restores_all_regions_on_the_new_engine(self):
+        global_te = self.global_te_cls()
+        old, new = MagicMock(), MagicMock()
+        for engine in (old, new):
+            engine.initialize.return_value = engine.register_memory.return_value = 0
+        with patch("mooncake.engine.TransferEngine", side_effect=[old, new]):
+            self.assertIs(global_te.get_transfer_engine("decode", None), old)
+            global_te.register_buffer([1024, 4096], [256, 512])
+            global_te.release_for_device_restart(old)
+            self.assertIsNone(global_te.transfer_engine)
+            self.assertIs(global_te.get_transfer_engine("decode", None), new)
+            global_te.reregister_buffer()
+        self.assertEqual(new.register_memory.call_args_list, [call(1024, 256), call(4096, 512)])
+        self.assertFalse(global_te._unregistered_ptrs)
+
+    def test_transport_selection_only_prepares_direct_hybrid_decode(self):
+        config = SimpleNamespace(ec_transfer_config=None, kv_transfer_config=None)
+        worker = SimpleNamespace(vllm_config=config)
+        prepare = self.mte.prepare_kv_transport_for_uce
+        self.assertIsNone(prepare(worker, 1))
+        config.ec_transfer_config = SimpleNamespace(is_ec_transfer_instance=False)
+        config.kv_transfer_config = SimpleNamespace(is_kv_transfer_instance=False)
+        self.assertIsNone(prepare(worker, 1))
+        for name, role in (("MultiConnector", "kv_consumer"), ("MooncakeHybridConnector", "kv_producer")):
+            config.kv_transfer_config = SimpleNamespace(is_kv_transfer_instance=True, kv_connector=name, kv_role=role)
+            self.assertIs(prepare(worker, 1), False)
+        config.kv_transfer_config = SimpleNamespace(
+            is_kv_transfer_instance=True, kv_connector="MooncakeHybridConnector", kv_role="kv_consumer"
+        )
+        config.ec_transfer_config = SimpleNamespace(is_ec_transfer_instance=True)
+        self.assertIs(prepare(worker, 1), False)
+        config.ec_transfer_config = SimpleNamespace(is_ec_transfer_instance=False)
+        transport, enable = Mock(), Mock()
+        owner = SimpleNamespace(kv_connector=SimpleNamespace(connector_worker=transport))
+        worker.model_runner = SimpleNamespace(kv_connector=SimpleNamespace(_connector=owner, set_disabled=enable))
+        resume = prepare(worker, 7)
+        transport.prepare_device_restart.assert_called_once_with(7)
+        transport.restore_after_device_restart.assert_not_called()
+        resume()
+        transport.restore_after_device_restart.assert_called_once_with()
+        enable.assert_called_once_with(False)
+
     def test_failed_initialization_is_not_retried(self):
         for failure in (-1, RuntimeError("native initialization failed")):
             with self.subTest(failure=failure):

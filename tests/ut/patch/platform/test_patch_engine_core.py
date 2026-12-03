@@ -29,6 +29,7 @@ import inspect
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
 import vllm.v1.engine.core as _engine_core_mod
 from vllm.v1.engine.core import DPEngineCoreProc as _UpstreamDPEngineCoreProc
 from vllm.v1.engine.core import EngineCoreProc as _UpstreamEngineCoreProc
@@ -124,7 +125,8 @@ def test_dp_proc_swap_leaves_pristine_when_both_disabled(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_run_engine_core_patch_delegates_and_passes_rank_args(monkeypatch):
+@pytest.mark.parametrize("fault_tolerance", [False, True])
+def test_run_engine_core_patch_delegates_and_passes_rank_args(monkeypatch, fault_tolerance):
     expected = object()
     calls = []
 
@@ -138,7 +140,11 @@ def test_run_engine_core_patch_delegates_and_passes_rank_args(monkeypatch):
     dp_proc_patch = MagicMock()
     monkeypatch.setattr(_engine_core_patch, "_patch_dp_engine_core_proc", dp_proc_patch)
 
-    vllm_config = object()
+    from vllm_ascend.core.uce_recovery import AscendEngineCoreSentinel
+
+    upstream = _engine_core_mod.EngineCoreSentinel
+    monkeypatch.setattr(_engine_core_mod, "EngineCoreSentinel", upstream)
+    vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(enable_fault_tolerance=fault_tolerance))
     result = _engine_core_patch._run_engine_core_patch_func(
         "engine-arg",
         vllm_config=vllm_config,
@@ -147,6 +153,7 @@ def test_run_engine_core_patch_delegates_and_passes_rank_args(monkeypatch):
     )
 
     assert result is expected
+    assert _engine_core_mod.EngineCoreSentinel is (AscendEngineCoreSentinel if fault_tolerance else upstream)
     assert calls == [
         (
             ("engine-arg",),

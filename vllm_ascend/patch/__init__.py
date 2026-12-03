@@ -148,6 +148,9 @@
 #      wrapper)
 #   3. `vllm.v1.engine.core.EngineCore.post_step` (pp-mtp patch, invocation
 #      moved here from patch_pp_mtp.py)
+#   4. Select the Ascend EngineCoreSentinel when FT is enabled so affected
+#      DPs invalidate their prefix cache before workers repair KV memory.
+#      Remove this override when Core provides a pre-restart recovery hook.
 #    Why:
 #       Previously patch_balance_schedule and patch_dyntra_lb_core
 #       each wrapped `EngineCoreProc.run_engine_core` independently, forming

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import threading
+import traceback
 from collections.abc import Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING
@@ -42,6 +43,7 @@ from vllm_ascend.worker.sentinel.eplb_redistribute import (
     reload_experts_from_disk,
     validate_expert_checkpoint_layout,
 )
+from vllm_ascend.worker.sentinel.hbm_uce import KvRepairPlan, clear_kv_repair_plan, get_kv_repair_plan
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
@@ -56,44 +58,39 @@ def _num_local_experts(model_state: EplbModelState) -> int:
 
 
 def fault_barrier_wrapper(method: Callable):
-    """Wrap a worker method so a device fault is handled where it happens.
+    """Quarantine a fault without consuming the UCE report before retry."""
 
-    If the wrapped method raises (for example, an EP all-reduce times out
-    because a peer died), mark the worker as faulted, stop and restart its
-    device, then re-raise the error. While the flag is set, wrapped calls fail
-    immediately instead of touching the broken device; ``retry`` clears it once
-    the process groups have been rebuilt. Only the first handler quarantines the
-    device; concurrent handlers wait for that quarantine and re-raise their own
-    error.
-    """
+    is_forward = method.__name__ == "execute_model"
+    is_output = method.__name__ == "get_output"
 
     def wrapped(self, *args, **kwargs):
         sentinel = _sentinel
         if sentinel is None:
             return method(self, *args, **kwargs)
         if sentinel.worker_faulted:
-            raise RuntimeError(f"[FT] worker is faulted and will not use the device until retry: {sentinel.fault_info}")
+            sentinel._fault_keepalive.append((self, args, kwargs))
+            raise RuntimeError(f"[FT] worker is quarantined: {sentinel.fault_info}")
+        completed = sentinel._completed_outputs
+        retire = len(completed) if is_forward else 0
         try:
-            return method(self, *args, **kwargs)
+            result = method(self, *args, **kwargs)
+            # Retire pinned async output buffers on the worker thread only
+            # after a subsequent forward has succeeded on the device.
+            if is_output:
+                completed.append(self)
+            elif retire and not sentinel.worker_faulted:
+                del completed[:retire]
+            return result
         except Exception as exc:
-            rank = getattr(self, "rank", None)
-            rank_desc = f"rank {rank}" if isinstance(rank, int) else "worker"
-            # The lock is held through the quarantine; concurrent handlers
-            # block here and propagate only after the reset completes.
             with sentinel._fault_lock:
-                if sentinel.worker_faulted:
-                    exc.__traceback__ = None
-                    raise exc
-                sentinel.worker_faulted = True
-                sentinel.fault_info = f"{type(exc).__name__}: {exc}"
-                logger.warning("[FT] Marking %s faulted after: %s", rank_desc, exc)
-                try:
-                    sentinel.reset_device()
-                except Exception:
-                    logger.exception("[FT] device reset failed on %s.", rank_desc)
-                # Drop the frames that pin device tensors of the broken stream.
-                exc.__traceback__ = None
-                raise RuntimeError(f"[FT] worker faulted: {sentinel.fault_info}")
+                # WorkerProc serializes the error. Pin tensor-owning frames until
+                # restart makes allocator stream events safe again.
+                sentinel._fault_keepalive.append(exc)
+                if not sentinel.worker_faulted:
+                    sentinel.worker_faulted = True
+                    sentinel.fault_info = f"{type(exc).__name__}: {exc}"
+                    logger.warning("[FT] Worker quarantined after %s", sentinel.fault_info)
+            raise
 
     return wrapped
 
@@ -118,25 +115,63 @@ class WorkerSentinel(GPUWorkerSentinel):
         self.worker_faulted = False
         self.fault_info: str | None = None
         self._fault_lock = threading.Lock()
+        self._fault_keepalive: list[object] = []
+        self._completed_outputs: list[object] = []
+        self._kv_repair: KvRepairPlan | None = None
+        self._restart_required = False
+        self._restore_transport = None
         _sentinel = self
 
     def query_mask(self, ft_request: FaultToleranceRequest) -> dict:
         """Report the dead-rank mask (upstream convention: 0=live, 1=dead)."""
         return {"mask": get_ep_all2all_manager().query_active_mask().tolist()}
 
-    def reset_device(self) -> None:
-        """Stop and restart the NPU, then rebuild the process groups."""
-        NPUPlatform.set_device(self.device)
-        torch_npu.npu.stop_device(self.device.index)
+    def prepare_hbm_retry(self) -> tuple[bool, bool]:
+        """Stop once. Keep the address report if the operator retries with abort=true."""
+        from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import prepare_kv_transport_for_uce
+
+        if self._restart_required:
+            raise RuntimeError("Incomplete NPU recovery requires an engine restart")
+        if self._kv_repair is None:
+            self.worker_faulted = True
+            self._restart_required = True
+            NPUPlatform.set_device(self.device)
+            timeout = self.worker.parallel_config.fault_tolerance_config.engine_recovery_timeout_sec
+            self._restore_transport = prepare_kv_transport_for_uce(self.worker, timeout)
+            if torch_npu.npu.stop_device(self.device.index):
+                raise RuntimeError("Could not stop NPU for fault recovery")
+            self._kv_repair = get_kv_repair_plan(self.device, getattr(self.worker.model_runner, "kv_caches", ()))
+            self._restart_required = False
+        return bool(self._kv_repair), self._restore_transport is not False
+
+    def retry(self, ft_request: FaultToleranceRequest):
+        if self._restart_required or self._kv_repair is None:
+            raise RuntimeError("NPU retry requires successful preflight")
+        # Restart consumes the hardware report. A later retry must not hide a
+        # partial KV repair or a failed graph/transport rebuild.
+        repair = self._kv_repair
+        self._kv_repair = None
+        self._restart_required = ft_request.params["ascend_kv_uce"] or callable(self._restore_transport)
         torch_npu.npu.restart_device(self.device.index)
         torch_npu.distributed.reinit_process_group(None, False)
         torch.npu.synchronize()
-
-    def retry(self, ft_request: FaultToleranceRequest):
-        # Reset first so hung device collectives are aborted, then run the
-        # upstream retry and clear the fault flag once the groups are rebuilt.
-        self.reset_device()
         super().retry(ft_request)
+        if repair:
+            clear_kv_repair_plan(repair)
+            torch.npu.synchronize()
+        if callable(self._restore_transport):
+            self._restore_transport()
+        if ft_request.params["ascend_kv_uce"]:
+            from vllm_ascend.worker.sentinel.graph_recovery import recover_hbm_runtime
+
+            recover_hbm_runtime(self.worker)
+        for obj in self._fault_keepalive:
+            if isinstance(obj, BaseException):
+                traceback.clear_frames(obj.__traceback__)
+        self._fault_keepalive.clear()
+        self._completed_outputs.clear()
+        self._restore_transport = None
+        self._restart_required = False
         self.worker_faulted = False
         self.fault_info = None
 

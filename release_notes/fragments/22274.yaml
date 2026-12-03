@@ -1,0 +1,10 @@
+pr: 22274
+entries:
+  - category: feature
+    text: >-
+      With fault tolerance enabled, retry with abort=true can recover an HBM
+      uncorrectable error contained in KV cache. Requests are aborted and the
+      local prefix cache on each affected data-parallel rank is invalidated.
+      This supports local KV and direct Mooncake Hybrid Decode on intact ranks.
+      Non-KV errors, draft or active encoder graphs, and incomplete repairs
+      require an engine restart.

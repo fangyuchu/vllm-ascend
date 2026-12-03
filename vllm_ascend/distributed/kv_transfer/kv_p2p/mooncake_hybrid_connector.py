@@ -537,16 +537,7 @@ class KVCacheRecvingThread(threading.Thread):
         self.remote_metadata_lock = threading.Lock()
 
         self.request_queue: queue.Queue[Any] = queue.Queue()
-        first_kv_cache = next(iter(self.kv_caches.values()))
-        # NPU device selection is thread-local. Executor workers do not inherit
-        # the device selected by the model worker thread and would otherwise
-        # use device 0 on their first NPU operation.
-        kv_cache_device = first_kv_cache[0].device
-        self.executor = ThreadPoolExecutor(
-            max_workers=32,
-            initializer=torch.npu.set_device,
-            initargs=(kv_cache_device,),
-        )
+        self.executor = self.create_executor()
         self.peer_request_queues: defaultdict[tuple[str, int], deque[dict[str, Any]]] = defaultdict(deque)
         self.active_peer_request_handlers: set[tuple[str, int]] = set()
         self.peer_request_queues_lock = threading.Lock()
@@ -594,6 +585,11 @@ class KVCacheRecvingThread(threading.Thread):
                 self.num_kv_heads = max(self.model_config.hf_text_config.num_key_value_heads // self.tp_size, 1)
         self.proc_not_transfer_request: dict[str, bool] = {}
         self.proc_not_transfer_request_lock = threading.Lock()
+
+    def create_executor(self) -> ThreadPoolExecutor:
+        # NPU device selection is thread-local, including after device restart.
+        device = next(iter(self.kv_caches.values()))[0].device
+        return ThreadPoolExecutor(max_workers=32, initializer=torch.npu.set_device, initargs=(device,))
 
     def add_request(
         self,
@@ -721,6 +717,13 @@ class KVCacheRecvingThread(threading.Thread):
             return has_finished_marker
 
     def _handle_request(self, req_meta: dict[str, Any]):
+        try:
+            self._transfer_and_notify_peer(req_meta)
+        finally:
+            # Device restart drains the queue through the final peer acknowledgement.
+            self.request_queue.task_done()
+
+    def _transfer_and_notify_peer(self, req_meta: dict[str, Any]):
         request_id = req_meta["request_id"]
         remote_request_id = req_meta["remote_request_id"]
         remote_host = req_meta["remote_host"]
@@ -744,7 +747,6 @@ class KVCacheRecvingThread(threading.Thread):
                     self.task_tracker.update_done_task_count(request_id)
                 with self.proc_not_transfer_request_lock:
                     self.proc_not_transfer_request.pop(remote_request_id, None)
-            self.request_queue.task_done()
             # Always send the done signal to the remote host to ensure proper
             # resource cleanup. Failing to do so may cause a memory leak on the
             # remote host.
@@ -2009,6 +2011,29 @@ class MooncakeConnectorWorker:
             if time.time() - start_wait_time > 5 * 60:
                 raise RuntimeError("Timeout waiting for KV Cache thread to be ready.")
             time.sleep(3)
+
+    def prepare_device_restart(self, timeout_seconds: float) -> None:
+        recv = self.kv_recv_thread
+        if recv is None or recv.engine is not self.engine or self.xfer_handshake_metadata is None:
+            raise RuntimeError("Mooncake Decode transport is not ready for device restart")
+        pending = recv.request_queue
+        with pending.all_tasks_done:
+            if not pending.all_tasks_done.wait_for(lambda: pending.unfinished_tasks == 0, timeout=timeout_seconds):
+                raise RuntimeError("Mooncake KV receives did not drain before device restart")
+        recv.executor.shutdown(wait=True)
+        global_te.release_for_device_restart(self.engine)
+        self.engine = recv.engine = None
+
+    def restore_after_device_restart(self) -> None:
+        recv = self.kv_recv_thread
+        assert recv is not None and self.xfer_handshake_metadata is not None
+        if global_te.transfer_engine is not None:
+            raise RuntimeError("Mooncake transfer engine was recreated before Decode transport recovery")
+        engine = global_te.get_transfer_engine(self.side_channel_host, device_name=None)
+        global_te.reregister_buffer()
+        recv.executor = recv.create_executor()
+        self.te_rpc_port = self.xfer_handshake_metadata.te_rpc_port = engine.get_rpc_port()
+        self.engine = recv.engine = engine
 
     def get_finished(self) -> tuple[set[str], set[str]]:
         done_sending = (

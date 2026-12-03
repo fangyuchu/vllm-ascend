@@ -96,9 +96,15 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
         thread.block_len_per_addr = [16, 8, 32]
         thread.block_stride_per_addr = [32, 16, 64]
         thread.engine = MagicMock()
-        thread._send_done_recv_signal = MagicMock()
 
-        for outcome in ("success", "empty", "failure"):
+        def acknowledge(remote_request_id, *_):
+            self.assertEqual(thread.request_queue.unfinished_tasks, 1)
+            if remote_request_id.endswith("ack_failure"):
+                raise RuntimeError("peer ACK failed")
+
+        thread._send_done_recv_signal = MagicMock(side_effect=acknowledge)
+
+        for outcome in ("success", "empty", "failure", "ack_failure"):
             with self.subTest(outcome=outcome):
                 request_id = f"decode-{outcome}"
                 remote_request_id = f"prefill-{outcome}"
@@ -123,7 +129,12 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
                 with patch(
                     "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector.logger.exception"
                 ) as log_exception:
-                    thread._handle_request(req_meta)
+                    if outcome == "ack_failure":
+                        with self.assertRaisesRegex(RuntimeError, "peer ACK failed"):
+                            thread._handle_request(req_meta)
+                    else:
+                        thread._handle_request(req_meta)
+                self.assertEqual(thread.request_queue.unfinished_tasks, 0)
                 self.assertEqual(log_exception.call_count, int(outcome == "failure"))
                 if outcome == "empty":
                     thread.engine.batch_transfer_sync_read.assert_not_called()
@@ -328,6 +339,41 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
         )
         self.assertIn(peer_key, thread.active_peer_request_handlers)
         thread.executor.submit.assert_called_once_with(thread._handle_peer_requests, peer_key)
+
+
+class TestHybridDecodeDeviceRestart(unittest.TestCase):
+    def test_drain_precedes_release_and_restore_refreshes_both_owners(self):
+        worker = object.__new__(MooncakeConnectorWorker)
+        worker.engine = old = object()
+        worker.kv_recv_thread = recv = MagicMock()
+        recv.engine = old
+        recv.request_queue = queue.Queue()
+        recv.request_queue.put("in flight")
+        worker.xfer_handshake_metadata = MagicMock()
+        worker.side_channel_host = "decode"
+        module = "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector"
+        with patch(module + ".global_te") as global_te:
+            with self.assertRaisesRegex(RuntimeError, "did not drain"):
+                worker.prepare_device_restart(0)
+            global_te.release_for_device_restart.assert_not_called()
+            recv.executor.shutdown.assert_not_called()
+            recv.request_queue.get_nowait()
+            recv.request_queue.task_done()
+            worker.prepare_device_restart(1)
+            recv.executor.shutdown.assert_called_once_with(wait=True)
+            global_te.release_for_device_restart.assert_called_once_with(old)
+            self.assertIsNone(recv.engine)
+            self.assertIsNone(worker.engine)
+            global_te.transfer_engine = None
+            new = global_te.get_transfer_engine.return_value
+            new.get_rpc_port.return_value = 32001
+            worker.restore_after_device_restart()
+            global_te.reregister_buffer.assert_called_once_with()
+            self.assertIs(worker.engine, new)
+            self.assertIs(recv.engine, new)
+            self.assertIs(recv.executor, recv.create_executor.return_value)
+            self.assertEqual(worker.te_rpc_port, 32001)
+            self.assertEqual(worker.xfer_handshake_metadata.te_rpc_port, 32001)
 
 
 class TestMooncakeHybridConnectorWorker(unittest.TestCase):
