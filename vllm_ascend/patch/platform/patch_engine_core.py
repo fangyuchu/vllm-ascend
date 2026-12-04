@@ -14,15 +14,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from functools import wraps
-
 import vllm.v1.engine.core as _engine_core_mod
 from vllm.v1.engine.core import EngineCoreProc
-from vllm.v1.fault_tolerance.engine_core_sentinel import EngineCoreSentinel
-from vllm.v1.fault_tolerance.utils import FaultToleranceRequest, FaultToleranceResult
 
 from vllm_ascend.ascend_config import init_ascend_config
-from vllm_ascend.device.device_config import is_950
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceDPEngineCoreProc, _balance_scheduling_enabled
 from vllm_ascend.patch.platform.patch_dyntra_lb_core import DyntraLBDPEngineCoreProc, _get_dyntra_lb_config
 from vllm_ascend.patch.platform.patch_dyntra_lb_core import _print_rank_0 as dyntra_print_rank_0
@@ -30,7 +25,6 @@ from vllm_ascend.patch.platform.patch_dyntra_lb_core import _print_rank_0 as dyn
 _PATCHED = False
 
 _OriginalRunEngineCore = EngineCoreProc.run_engine_core
-_OriginalScaleDown = EngineCoreSentinel.scale_down
 
 
 def _patch_dp_engine_core_proc(vllm_config, dp_rank: int):
@@ -55,13 +49,6 @@ def _run_engine_core_patch_func(*args, dp_rank: int = 0, local_dp_rank: int = 0,
     return _OriginalRunEngineCore(*args, dp_rank=dp_rank, local_dp_rank=local_dp_rank, **kwargs)
 
 
-@wraps(_OriginalScaleDown)
-def _scale_down_patch_func(self: EngineCoreSentinel, ft_request: FaultToleranceRequest) -> FaultToleranceResult:
-    if is_950():
-        raise ValueError("[FT] Fault-tolerant scale-down is not supported on Ascend 950 (A5).")
-    return _OriginalScaleDown(self, ft_request)
-
-
 def _apply_patch() -> None:
     global _PATCHED
     if _PATCHED:
@@ -73,7 +60,6 @@ def _apply_patch() -> None:
     # 1. Patch EngineCore.__init__ by _apply_profiling_patches
     # 2. Patch class DPEngineCoreProc by _patch_dp_engine_core_proc
     EngineCoreProc.run_engine_core = staticmethod(_run_engine_core_patch_func)
-    EngineCoreSentinel.scale_down = _scale_down_patch_func  # type: ignore[method-assign]
 
 
 _apply_patch()
