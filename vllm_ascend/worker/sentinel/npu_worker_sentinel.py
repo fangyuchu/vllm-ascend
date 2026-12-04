@@ -42,6 +42,7 @@ from vllm_ascend.worker.sentinel.eplb_redistribute import (
     densify_routing_tables,
     reload_experts_from_disk,
     validate_expert_checkpoint_layout,
+    validate_expert_reload_methods,
 )
 
 if TYPE_CHECKING:
@@ -211,9 +212,14 @@ class WorkerSentinel(GPUWorkerSentinel):
                     "Please upgrade the CANN/torch_npu version."
                 )
 
-        self._get_drafter_reload_info()
+        drafter_info = self._get_drafter_reload_info()
+        target_model = self._eplb_model_state().model
+        validate_expert_reload_methods(target_model.moe_layers)
+        if drafter_info is not None:
+            draft_state, _, _ = drafter_info
+            validate_expert_reload_methods(draft_state.model.moe_layers)
         validate_expert_checkpoint_layout(
-            self._eplb_model_state().model,
+            target_model,
             config.model_config,
             config.load_config,
         )

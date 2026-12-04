@@ -178,6 +178,10 @@ def try_share_dspark_mega_moe_buffer(
     context_kv_only: bool = False,
 ) -> bool:
     """Check the supported DSpark configuration before probing its MoE buffers."""
+    if vllm_config.parallel_config.enable_fault_tolerance:
+        # Shared windows bypass the initialization that registers the FT rank mask.
+        return False
+
     draft_hf = getattr(draft_model_config, "hf_config", None)
     # TODO: Validate more A5 DSpark models before relaxing the V4.1 gate.
     # The sharing probe adds a startup collective even for dense drafts

@@ -374,7 +374,7 @@ def test_only_channel_v41_dspark_attempts_sharing_after_native_load(
     spec.context_kv_only = kv_only
     spec.vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=target_type)))
     spec._lmhead_tp_wrap_draft_logits = lambda model: None
-    spec.vllm_config.parallel_config = SimpleNamespace(use_ubatching=use_ubatching)
+    spec.vllm_config.parallel_config = SimpleNamespace(use_ubatching=use_ubatching, enable_fault_tolerance=False)
     target, draft, scope = object(), SimpleNamespace(), object()
     bind = Mock()
     layouts = Mock(side_effect=lambda model: model)
