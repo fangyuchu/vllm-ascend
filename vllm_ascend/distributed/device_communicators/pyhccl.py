@@ -50,6 +50,7 @@ class PyHcclCommunicator:
                 it will be bind to f"npu:{local_rank}".
             library_path: the path to the HCCL library. If None, it will
                 use the default library path.
+            warmup: Whether to issue a collective after communicator creation.
         It is the caller's responsibility to make sure each communicator
         is bind to a unique device.
         """
@@ -129,14 +130,6 @@ class PyHcclCommunicator:
                 stream.synchronize()
                 del data
 
-    def _check_tensor_device(self, tensor: torch.Tensor) -> None:
-        assert tensor.device == self.device, (
-            f"this hccl communicator is created to work on {self.device}, but the tensor is on {tensor.device}"
-        )
-
-    def _get_stream(self, stream):
-        return stream if stream is not None else current_stream()
-
     def close(self) -> None:
         """Destroy the native communicator at most once."""
         if not self.available:
@@ -152,11 +145,17 @@ class PyHcclCommunicator:
             return None
         if not self.available:
             raise RuntimeError("HCCL communicator is closed")
-        self._check_tensor_device(in_tensor)
-        stream = self._get_stream(stream)
+        # hccl communicator created on a specific device
+        # will only work on tensors on the same device
+        # otherwise it will cause "illegal memory access"
+        assert in_tensor.device == self.device, (
+            f"this hccl communicator is created to work on {self.device}, but the input tensor is on {in_tensor.device}"
+        )
 
         out_tensor = torch.empty_like(in_tensor)
 
+        if stream is None:
+            stream = current_stream()
         self.hccl.hcclAllReduce(
             buffer_type(in_tensor.data_ptr()),
             buffer_type(out_tensor.data_ptr()),
@@ -171,8 +170,11 @@ class PyHcclCommunicator:
     def send(self, tensor: torch.Tensor, dst: int, stream=None):
         if self.disabled:
             return None
-        self._check_tensor_device(tensor)
-        stream = self._get_stream(stream)
+        assert tensor.device == self.device, (
+            f"this hccl communicator is created to work on {self.device}, but the input tensor is on {tensor.device}"
+        )
+        if stream is None:
+            stream = current_stream()
         self.hccl.hcclSend(
             buffer_type(tensor.data_ptr()),
             tensor.numel(),
@@ -185,8 +187,11 @@ class PyHcclCommunicator:
     def recv(self, tensor: torch.Tensor, src: int, stream=None):
         if self.disabled:
             return None
-        self._check_tensor_device(tensor)
-        stream = self._get_stream(stream)
+        assert tensor.device == self.device, (
+            f"this hccl communicator is created to work on {self.device}, but the input tensor is on {tensor.device}"
+        )
+        if stream is None:
+            stream = current_stream()
         self.hccl.hcclRecv(
             buffer_type(tensor.data_ptr()),
             tensor.numel(),
@@ -201,8 +206,11 @@ class PyHcclCommunicator:
             return
         if not self.available:
             raise RuntimeError("HCCL communicator is closed")
-        self._check_tensor_device(tensor)
-        stream = self._get_stream(stream)
+        assert tensor.device == self.device, (
+            f"this hccl communicator is created to work on {self.device}, but the input tensor is on {tensor.device}"
+        )
+        if stream is None:
+            stream = current_stream()
         buffer = buffer_type(tensor.data_ptr())
         self.hccl.hcclBroadcast(
             buffer,
@@ -216,7 +224,8 @@ class PyHcclCommunicator:
     def batch_isend_irecv(self, p2p_ops: list, stream=None):
         if self.disabled:
             return
-        stream = self._get_stream(stream)
+        if stream is None:
+            stream = current_stream()
         for op in p2p_ops:
             if op.op is torch.distributed.isend:
                 self.send(op.tensor, op.group_peer, stream)

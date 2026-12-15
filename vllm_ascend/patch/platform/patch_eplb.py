@@ -6,6 +6,7 @@
 from collections.abc import Sequence
 from contextlib import nullcontext
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import dataclass, replace
 from functools import wraps
 from inspect import signature
@@ -13,7 +14,6 @@ from typing import Any, Literal, get_args
 
 import numpy as np
 import torch
-import vllm.distributed.nixl_utils as _nixl_utils
 from pydantic.dataclasses import rebuild_dataclass
 from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.config import parallel as _parallel_config
@@ -67,13 +67,6 @@ class _AscendAsyncLayerResult:
     is_last_result: bool
 
 
-# Ascend does not use NIXL; EPLB is routed to torch_gloo (the stateless gloo
-# cpu_group is registered into torch's global _world). Pretend NIXL is
-# available so vLLM's "elastic EP + async EPLB requires NIXL" check passes;
-# the communicator is normalized back to torch_gloo in _validate_eplb_config.
-_nixl_utils.is_nixl_available = lambda: True
-
-
 class _DeferredConsumedEvent:
     """Delay the worker acknowledgement until Ascend commit hooks finish."""
 
@@ -94,7 +87,7 @@ class _DeferredConsumedEvent:
         self._consumed_event.record(self._stream)
 
 
-class _CudaAlikeEplbPlatformProxy:
+class _AscendEplbPlatformProxy:
     """Delegate platform operations while exposing EPLB validation capability."""
 
     def __init__(self, platform) -> None:
@@ -293,8 +286,9 @@ def select_provisional_eplb_communicator(eplb_config) -> None:
 
 def _patch_parallel_config() -> None:
     platform = _parallel_config.current_platform
-    if not isinstance(platform, _CudaAlikeEplbPlatformProxy):
-        _parallel_config.current_platform = _CudaAlikeEplbPlatformProxy(platform)
+    legacy = vllm_version_is("0.34.0")
+    if legacy and not isinstance(platform, _AscendEplbPlatformProxy):
+        _parallel_config.current_platform = _AscendEplbPlatformProxy(platform)
 
     original_post_init = _parallel_config.ParallelConfig.__post_init__
     if getattr(original_post_init, _PATCH_MARKER, False):
@@ -302,15 +296,21 @@ def _patch_parallel_config() -> None:
 
     @wraps(original_post_init)
     def _post_init(config):
-        if (
-            _is_npu_platform(_parallel_config.current_platform)
-            and config.enable_eplb
-            and config.eplb_config.communicator is None
-        ):
-            # Provisional per-process decision; must precede the upstream
-            # auto-selection below so it is not preempted by nixl/gloo.
+        if not (_is_npu_platform(_parallel_config.current_platform) and config.enable_eplb):
+            return original_post_init(config)
+        if legacy and config.eplb_config.communicator is None:
             select_provisional_eplb_communicator(config.eplb_config)
-        original_post_init(config)
+        if not (config.enable_elastic_ep and config.eplb_config.use_async):
+            return original_post_init(config)
+
+        # Ascend async EPLB uses Gloo/HIXL. Skip only the upstream NIXL
+        # requirement, keeping platform policy and communicator selection.
+        config.eplb_config = copy(config.eplb_config)
+        config.eplb_config.use_async = False
+        try:
+            original_post_init(config)
+        finally:
+            config.eplb_config.use_async = True
 
     setattr(_post_init, _PATCH_MARKER, True)
     _parallel_config.ParallelConfig.__post_init__ = _post_init
@@ -1047,7 +1047,7 @@ def _patch_async_move_to_workspace() -> None:
 if vllm_version_is("0.34.0"):
     _patch_eplb_policy_config()
     _patch_eplb_communicator_config()
-    _patch_parallel_config()
+_patch_parallel_config()
 _patch_initial_expert_layout()
 _patch_communicator_factory()
 _patch_explicit_transfer_execution()

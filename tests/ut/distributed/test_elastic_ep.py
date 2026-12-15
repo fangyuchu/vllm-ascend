@@ -1,6 +1,4 @@
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -12,6 +10,7 @@ from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from tests.ut.distributed.test_mega_moe_capture import make_capture_state
 from vllm_ascend.distributed.device_communicators.npu_communicator import _NpuAll2AllManager
+from vllm_ascend.distributed.elastic_ep import capture_enabled_key, elastic_execute
 from vllm_ascend.distributed.elastic_ep.elastic_execute import (
     AscendElasticEPScalingExecutor,
     setup_moe_comm_and_quant_method,
@@ -76,7 +75,6 @@ def _capture_mapping_executor(monkeypatch, width, dead_ranks):
     )
     worker.device = torch.device("cpu")
     executor._mega_moe_precommit_capture = True
-    executor._capture_old_dp_size = 4 - len(dead_ranks)
     executor.reconfig_request = SimpleNamespace(
         new_data_parallel_size=4,
         existing_dp_ranks=[rank for rank in range(4) if rank not in dead_ranks],
@@ -84,8 +82,9 @@ def _capture_mapping_executor(monkeypatch, width, dead_ranks):
     executor._mapping_source_rank = executor.reconfig_request.existing_dp_ranks[0]
     module = "vllm_ascend.distributed.elastic_ep.elastic_execute"
     monkeypatch.setattr(f"{module}.get_dp_group", lambda: SimpleNamespace(world_size=4, dead_dp_ranks=dead_ranks))
-    monkeypatch.setattr(f"{module}.get_standby_dp_group", lambda: object())
-    broadcast = MagicMock()
+    group = SimpleNamespace(rank_in_group=executor._mapping_source_rank, world_size=4)
+    monkeypatch.setattr(f"{module}.get_standby_dp_group", lambda: group)
+    broadcast = MagicMock(side_effect=lambda **kw: kw["physical_to_logical"])
     monkeypatch.setattr(f"{module}.upstream_elastic_execute.broadcast_expert_mapping", broadcast)
     return executor, model_state, broadcast
 
@@ -108,6 +107,7 @@ def test_capture_broadcast_preserves_survivors_and_serving_mapping(monkeypatch, 
     executor.broadcast_expert_mapping()
 
     sent = broadcast.call_args.kwargs["physical_to_logical"]
+    assert executor._capture_bootstrap_mapping is sent
     torch.testing.assert_close(sent, torch.tensor([expected]))
     assert state.physical_to_logical_map is original
     torch.testing.assert_close(original, snapshot)
@@ -139,7 +139,6 @@ def test_mega_restore_preserves_full_capacity_eplb_storage(monkeypatch):
     module = "vllm_ascend.distributed.elastic_ep.elastic_execute"
     monkeypatch.setattr(f"{module}.is_moe_layer", lambda _: True)
     monkeypatch.setattr(f"{module}.set_current_vllm_config", lambda _: nullcontext())
-    monkeypatch.setattr(f"{module}.refresh_model_routing_tables", MagicMock())
 
     executor._restore_capture_scale_up_model_state(4)
 
@@ -255,45 +254,44 @@ def _mega_restore_executor(monkeypatch, dead_ranks=(2,), quant_type=QuantType.W8
 @pytest.mark.parametrize("quant_type", [QuantType.NONE, QuantType.W8A8, QuantType.W4A8])
 @pytest.mark.parametrize("tp_size", [1, 2])
 def test_mega_middle_restore_exchanges_capture_decision(monkeypatch, quant_type, tp_size):
-    executor, _, _ = _mega_restore_executor(monkeypatch, quant_type=quant_type, tp_size=tp_size)
-    values = {}
-    store = SimpleNamespace(set=values.__setitem__, get=values.__getitem__)
-    monkeypatch.setattr(executor, "_capture_store", lambda request: store)
-    request = SimpleNamespace(new_data_parallel_size=4, operation_id="mega-restore")
-    enabled = quant_type in (QuantType.NONE, QuantType.W8A8)
-    assert executor._publish_capture_decision(request, old_dp_size=3) is enabled
-    assert executor._mega_moe_precommit_capture is enabled
-    new_executor, _ = _executor_and_worker()
-    assert new_executor._read_capture_decision(store, request.operation_id) is enabled
-    assert new_executor._mega_moe_precommit_capture is enabled
-    assert new_executor._capture_old_dp_size == 3
-
-
-@pytest.mark.parametrize("last_rank", [0, 1], ids=["late-survivor", "late-joiner"])
-@pytest.mark.parametrize("tp_size", [1, 2])
-def test_mapping_rendezvous_waits_for_all_ranks_in_current_operation(last_rank, tp_size):
-    last_rank = last_rank * tp_size + tp_size - 1
+    executor, worker, _ = _mega_restore_executor(monkeypatch, quant_type=quant_type, tp_size=tp_size)
+    worker.model_runner = SimpleNamespace(eep_eplb_suppressed=True)
     store = torch.distributed.HashStore()
-    store.set_timeout(timedelta(seconds=5))
-    key = AscendElasticEPScalingExecutor._capture_key
-    for rank in range(4 * tp_size):
-        store.set(key("previous", f"mapping/ready/{rank}"), b"1")
+    monkeypatch.setattr(elastic_execute, "get_cached_tcp_store_client", lambda *args: store)
+    request = SimpleNamespace(
+        new_data_parallel_size=4,
+        operation_id="mega-restore",
+        existing_dp_ranks=[0, 1, 3],
+        new_data_parallel_master_ip="127.0.0.1",
+        coord_store_port=1234,
+    )
+    enabled = quant_type in (QuantType.NONE, QuantType.W8A8)
+    assert executor._publish_capture_decision(request) is enabled
+    assert executor._mega_moe_precommit_capture is enabled
+    assert store.num_keys() == 1
+    assert store.get(capture_enabled_key(request.operation_id)) == (b"1" if enabled else b"0")
 
-    def arrive(rank):
-        executor, worker = _executor_and_worker()
-        worker.rank = rank % tp_size
-        worker.vllm_config.parallel_config.world_size = tp_size
-        worker.vllm_config.parallel_config.data_parallel_rank = rank // tp_size
-        executor._synchronize_capture_mapping_setup(store, "current", 4)
 
-    early_ranks = [rank for rank in range(4 * tp_size) if rank != last_rank]
-    with ThreadPoolExecutor(max_workers=len(early_ranks)) as pool:
-        futures = [pool.submit(arrive, rank) for rank in early_ranks]
-        store.wait([key("current", f"mapping/ready/{rank}") for rank in early_ranks])
-        assert all(not future.done() for future in futures)
-        arrive(last_rank)
-        for future in futures:
-            future.result(timeout=5)
+@pytest.mark.parametrize("existing", [True, False])
+def test_mapping_rendezvous_uses_target_ep_before_creating_mc2(monkeypatch, existing):
+    executor, _ = _executor_and_worker()
+    ep = SimpleNamespace(cpu_group=object())
+    request = object() if existing else None
+    mc2 = object()
+    calls = []
+
+    def create(config):
+        calls.append(("create", config))
+        return mc2
+
+    monkeypatch.setattr(torch.distributed, "barrier", lambda group: calls.append(("barrier", group)))
+    monkeypatch.setattr(executor, "_create_standby_mc2", create)
+    monkeypatch.setattr(executor, "_activate_ascend_standby_groups", lambda: calls.append("activate"))
+    monkeypatch.setattr(executor, "_materialize_hccl_group", lambda *args: calls.append(args))
+    assert executor._prepare_capture_mc2(ep, request) is mc2
+    assert calls == [("barrier", ep.cpu_group), ("create", request)] + ([] if existing else ["activate"]) + [
+        (mc2, "MC2")
+    ]
 
 
 @pytest.mark.parametrize("existing", [True, False])
@@ -305,7 +303,7 @@ def test_mega_commit_preserves_graphs_and_connects_fault_manager(monkeypatch, ex
         state.prepare_capture(topk=4)
     else:
         state.buffer.update_mask_buffer(2, True)
-    addresses = (state.buffer.context.data_ptr(), state.buffer.mask_buffer.data_ptr(), state.rank_map.data_ptr())
+    addresses = (state.buffer.context.data_ptr(), state.buffer.mask_buffer.data_ptr(), state.expert_map.data_ptr())
     executor._mega_moe_precommit_capture_done = True
     manager = _NpuAll2AllManager(4, torch.device("cpu"))
     group = SimpleNamespace(world_size=4, ranks=[0, 1, 3, 2])
@@ -329,11 +327,11 @@ def test_mega_commit_preserves_graphs_and_connects_fault_manager(monkeypatch, ex
     executor._commit_mega_moe_restore(existing)
     assert not state.capture_active
     assert not state.buffer.mask_buffer.any()
-    assert state.rank_map.tolist() == [0, 1, 3, 2]
+    assert state.expert_map.view(4, 4)[:, 0].tolist() == [0, 4, 12, 8]
     assert addresses == (
         state.buffer.context.data_ptr(),
         state.buffer.mask_buffer.data_ptr(),
-        state.rank_map.data_ptr(),
+        state.expert_map.data_ptr(),
     )
     assert calls.index("_synchronize_capture_context_rendezvous") < calls.index("_resume_async_eplb_from_bootstrap")
     manager.update_mask(3)

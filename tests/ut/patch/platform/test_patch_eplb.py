@@ -37,7 +37,7 @@ def _npu_parallel_config_platform():
             yield
         return
     proxy = parallel_module.current_platform
-    assert isinstance(proxy, patch_eplb._CudaAlikeEplbPlatformProxy)
+    assert isinstance(proxy, patch_eplb._AscendEplbPlatformProxy)
     original_platform = proxy._platform
     proxy._platform = _FakeNpuPlatform()
     try:
@@ -270,7 +270,7 @@ def test_parallel_config_platform_patch_is_idempotent():
             NPUPlatform.check_and_update_eplb_config(config)
         probe.assert_called_once_with()
         assert config.eplb_config.communicator == "hixl"
-        assert not isinstance(proxy, patch_eplb._CudaAlikeEplbPlatformProxy)
+        assert not isinstance(proxy, patch_eplb._AscendEplbPlatformProxy)
 
     assert parallel_module.current_platform is proxy
 

@@ -4,12 +4,12 @@
 """Worker-owned serving progress, shared with EngineCore without executor changes."""
 
 from contextvars import ContextVar
-from functools import wraps
+from functools import partial, wraps
 from multiprocessing.reduction import ForkingPickler
 
 import torch
 from vllm.distributed import get_dp_group
-from vllm.distributed.parallel_state import GroupCoordinator
+from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 
 _CURRENT_STATE: ContextVar[torch.Tensor | None] = ContextVar("ascend_dp_collective_state", default=None)
 
@@ -41,7 +41,17 @@ def track_dp_collectives(execute_model):
     @wraps(execute_model)
     def wrapped(self, *args, **kwargs):
         state = getattr(self, "_elastic_ep_dp_state", None)
-        token = _CURRENT_STATE.set(state.tensor if state is not None else None)
+        if state is None or should_skip_dp_coordination():
+            return execute_model(self, *args, **kwargs)
+        # A commit replaces the DP group. Bind only once per serving group,
+        # leaving TP, standby groups and the coordinator class untouched.
+        group = get_dp_group()
+        if not getattr(group, "_ascend_tracks_progress", False):
+            group.cpu_all_reduce_ = partial(
+                _tracked_cpu_all_reduce, group.cpu_all_reduce_, group.rank_in_group, group.world_size
+            )
+            group._ascend_tracks_progress = True
+        token = _CURRENT_STATE.set(state.tensor)
         try:
             return execute_model(self, *args, **kwargs)
         finally:
@@ -50,25 +60,18 @@ def track_dp_collectives(execute_model):
     return wrapped
 
 
-_cpu_all_reduce = GroupCoordinator.cpu_all_reduce_
-
-
-@wraps(_cpu_all_reduce)
-def _tracked_cpu_all_reduce(group, tensor):
+def _tracked_cpu_all_reduce(reduce, rank, size, tensor):
     state = _CURRENT_STATE.get()
-    if state is None or group is not get_dp_group():
-        return _cpu_all_reduce(group, tensor)
+    # Only sync_cudagraph_and_dp_padding publishes serving progress.
+    if state is None or tensor.shape != (7, size) or tensor.dtype != torch.int32:
+        return reduce(tensor)
     entered = int(state[0].item()) + 1
     state[0] = entered
     metadata = torch.cat((tensor, torch.zeros_like(tensor[:1])))
-    metadata[-1, group.rank_in_group] = entered
-    _cpu_all_reduce(group, metadata)
+    metadata[-1, rank] = entered
+    reduce(metadata)
     tensor.copy_(metadata[:-1])
     completed = int(metadata[-1].max().item())
     state[0] = completed
     state[1] = completed
     return tensor
-
-
-def install_dp_collective_tracking() -> None:
-    GroupCoordinator.cpu_all_reduce_ = _tracked_cpu_all_reduce

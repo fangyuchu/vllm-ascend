@@ -278,7 +278,7 @@ class TestNPUWorkerV2(TestBase):
                 worker.worker_sentinel = WorkerSentinel(worker, device=MagicMock())
 
                 worker.load_model(load_dummy_weights=load_dummy_weights)
-                worker.model_runner.load_model.assert_called_once_with(load_dummy_weights)
+                worker.model_runner.load_model.assert_called_once_with(load_dummy_weights=load_dummy_weights)
 
                 if load_dummy_weights:
                     mock_get_manager.assert_not_called()

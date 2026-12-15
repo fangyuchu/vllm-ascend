@@ -142,6 +142,7 @@ class TestNPUWorker(TestBase):
                 worker.vllm_config = config
                 worker.parallel_config = SimpleNamespace(
                     world_size=8,
+                    enable_elastic_ep=False,
                     tensor_parallel_size=1,
                     pipeline_parallel_size=1,
                     prefill_context_parallel_size=pcp_size,

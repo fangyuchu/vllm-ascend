@@ -5,7 +5,6 @@ import gc
 from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from functools import partial
-from itertools import repeat
 
 import msgspec
 import torch
@@ -44,7 +43,7 @@ from vllm_ascend.compilation.acl_graph import (
     set_draft_graph_params,
     set_graph_params,
 )
-from vllm_ascend.distributed.elastic_ep import SUPPORTS_FAULT_SCALE_UP
+from vllm_ascend.distributed.elastic_ep import SUPPORTS_FAULT_SCALE_UP, capture_enabled_key
 from vllm_ascend.distributed.elastic_ep.mega_moe_capture import MegaMoeCaptureState, ep_to_mc2_ranks
 from vllm_ascend.distributed.elastic_ep.standby_state import (
     create_ascend_standby_groups,
@@ -52,7 +51,6 @@ from vllm_ascend.distributed.elastic_ep.standby_state import (
     pop_ascend_standby_groups,
 )
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator
-from vllm_ascend.distributed.eplb.eplb_state import refresh_model_routing_tables
 from vllm_ascend.distributed.parallel_state import (
     _replace_ascend_active_groups,
     get_mc2_group,
@@ -68,16 +66,64 @@ from vllm_ascend.ops.fused_moe.moe_comm_method import (
 from vllm_ascend.ops.fused_moe.moe_utils import _get_cann_mega_moe_quant_settings
 from vllm_ascend.quantization.quant_type import QuantType
 
-_EXISTING_DP_RANKS_KEY = "eep_existing_dp_ranks"
-_BOOTSTRAP_EXPERT_PARAMETER_PREFIX = "__elastic_bootstrap_expert__."
+
+def _transfer_parameters(model, expert_weights, include_expert_weights):
+    # EPLB may expose one tensor per expert instead of a single layer tensor.
+    experts = {}
+    for layer in expert_weights:
+        for weight in layer:
+            for tensor in (weight,) if isinstance(weight, torch.Tensor) else weight:
+                experts.setdefault(tensor.data_ptr(), tensor)
+
+    seen = set(experts)
+    params = {}
+
+    def add(name, tensor):
+        if tensor.device.type != "npu" or name.endswith("expert_map") or tensor.data_ptr() in seen:
+            return
+        params[name] = tensor.data
+        seen.add(tensor.data_ptr())
+
+    def collect_attributes(module, prefix):
+        # Static quantization keeps some scales and offsets outside state_dict.
+        for name, value in vars(module).items():
+            if isinstance(value, torch.Tensor):
+                add(f"{prefix}.{name}", value)
+            elif isinstance(value, AttentionImplBase):
+                collect_attributes(value, f"{prefix}.{name}")
+
+    for name, tensor in model.state_dict().items():
+        add(name, tensor)
+    if include_expert_weights:
+        for index, tensor in enumerate(experts.values()):
+            # EPLB registers one-byte weights as uint8 views on survivors.
+            # Joiners still expose the original dtype until set_eplb_state.
+            weight = tensor.data
+            if weight.element_size() == 1:
+                weight = weight.view(torch.uint8)
+            params[f"__elastic_bootstrap_expert__.{index:08d}"] = weight
+    required = set(params)
+    for name, module in model.named_modules():
+        collect_attributes(module, name)
+    return params, required
 
 
-def _weight_senders(existing: list[int], target_size: int) -> dict[int, int]:
-    """Pair joining ranks with surviving weight senders in DP rank order."""
-    joining = sorted(set(range(target_size)).difference(existing))
-    count, extra = divmod(len(joining), len(existing))
-    senders = (source for index, rank in enumerate(existing) for source in repeat(rank, count + (index < extra)))
-    return dict(zip(joining, senders, strict=True))
+def _transfer_order(local, peer, is_sender):
+    # Only unregistered, rank-local attributes may be absent on the peer.
+    sender, receiver = (local, peer) if is_sender else (peer, local)
+    for name in sender.keys() ^ receiver.keys():
+        _, _, required = sender[name] if name in sender else receiver[name]
+        if required:
+            raise ValueError(f"Missing Elastic EP weight {name}")
+    names = [name for name in sender if name in receiver]
+    for name in names:
+        if sender[name][:2] != receiver[name][:2]:
+            raise ValueError(
+                f"Incompatible Elastic EP weight {name}: sender={sender[name][:2]}, receiver={receiver[name][:2]}"
+            )
+    if not names:
+        raise ValueError("No common Elastic EP weights")
+    return names
 
 
 def ascend_batch_transfer_weights(
@@ -89,92 +135,38 @@ def ascend_batch_transfer_weights(
     stream=None,
     include_expert_weights: bool = False,
 ) -> None:
-    # Ascend HCCL P2P weight transfer collects params from __dict__/AttentionImplBase,
-    # negotiates parameter names via the TCP store.
     device_comm = dp_group.device_communicator
-    tcp_store_group = dp_group.tcp_store_group
     if device_comm is None:
         raise ValueError("No device communicator found")
-
-    expert_weights_set = set()
-    for weight_group in expert_weights:
-        for weight in weight_group:
-            if isinstance(weight, torch.Tensor):
-                expert_weights_set.add(weight.data_ptr())
-            else:
-                expert_weights_set.update(w.data_ptr() for w in weight)
-
-    state_dict = model.state_dict()
-    all_params = []
-    all_params_ptrs = set()
-    all_params_name = []
-
-    for name, param in state_dict.items():
-        if name.endswith("expert_map"):
-            continue
-        ptr = param.data_ptr()
-        if ptr not in all_params_ptrs and ptr not in expert_weights_set:
-            if param.device.type == "npu":
-                all_params.append(param.data)
-                all_params_ptrs.add(ptr)
-                all_params_name.append(name)
-
-    def handle_sub_module(submodule, submodule_name):
-        for attr_name, attr_value in submodule.__dict__.items():
-            if attr_name.endswith("expert_map"):
-                continue
-            if isinstance(attr_value, torch.Tensor):
-                data_ptr = attr_value.data_ptr()
-                if data_ptr not in all_params_ptrs and data_ptr not in expert_weights_set:
-                    if attr_value.device.type == "npu":
-                        all_params.append(attr_value)
-                        all_params_ptrs.add(data_ptr)
-                        all_params_name.append(submodule_name + "." + attr_name)
-            if isinstance(attr_value, AttentionImplBase):
-                handle_sub_module(attr_value, submodule_name + "." + attr_name)
-
-    # Static quantization uses plain tensor attributes, including input scale
-    # reciprocals and offsets, which are absent from state_dict().
-    for module_name, module in model.named_modules():
-        handle_sub_module(module, module_name)
-
-    expert_params: list[torch.Tensor] = []
-    expert_param_ptrs: set[int] = set()
-    if include_expert_weights:
-        for weight_group in expert_weights:
-            for weight in weight_group:
-                tensors = (weight,) if isinstance(weight, torch.Tensor) else weight
-                for tensor in tensors:
-                    ptr = tensor.data_ptr()
-                    if ptr not in expert_param_ptrs:
-                        param = tensor.data
-                        expert_params.append(param)
-                        expert_param_ptrs.add(ptr)
-        for index, param in enumerate(expert_params):
-            all_params.append(param)
-            all_params_name.append(f"{_BOOTSTRAP_EXPERT_PARAMETER_PREFIX}{index:08d}")
-
+    params, required = _transfer_parameters(model, expert_weights, include_expert_weights)
+    manifest = {name: (tuple(t.shape), t.dtype, name in required) for name, t in params.items()}
+    store = dp_group.tcp_store_group
     if is_sender:
-        tcp_store_group.send_obj(all_params_name, dst=peer_rank)
-        peer_rank_all_params_name = tcp_store_group.recv_obj(src=peer_rank)
+        store.send_obj(manifest, dst=peer_rank)
+        peer = store.recv_obj(src=peer_rank)
     else:
-        peer_rank_all_params_name = tcp_store_group.recv_obj(src=peer_rank)
-        tcp_store_group.send_obj(all_params_name, dst=peer_rank)
+        peer = store.recv_obj(src=peer_rank)
+        store.send_obj(manifest, dst=peer_rank)
 
-    if len(all_params_name) != len(peer_rank_all_params_name):
-        peer_names = set(peer_rank_all_params_name)
-        all_params = [param for name, param in zip(all_params_name, all_params) if name in peer_names]
-
-    assert len(all_params) > 0
-    transfer_stream = stream or torch.npu.current_stream()
-    p2p_ops = []
-    for param in all_params:
-        op = object.__new__(P2POp)
-        op.op = torch.distributed.isend if is_sender else torch.distributed.irecv
-        op.tensor = param
-        op.group_peer = peer_rank
-        p2p_ops.append(op)
-    device_comm.batch_isend_irecv(p2p_ops, stream=transfer_stream)
+    stream = stream or torch.npu.current_stream()
+    ops = []
+    # PyHCCL sends flat memory. Stage strided views and copy them back on
+    # the transfer stream, keeping the staging tensors alive through enqueue.
+    with torch.npu.stream(stream):
+        for name in _transfer_order(manifest, peer, is_sender):
+            param = params[name]
+            op = object.__new__(P2POp)
+            op.op = torch.distributed.isend if is_sender else torch.distributed.irecv
+            op.tensor = param.contiguous()
+            op.group_peer = peer_rank
+            ops.append(op)
+            if op.tensor is not param:
+                device_comm.batch_isend_irecv(ops, stream=stream)
+                ops.clear()
+                if not is_sender:
+                    param.copy_(op.tensor)
+        if ops:
+            device_comm.batch_isend_irecv(ops, stream=stream)
 
 
 def setup_moe_comm_and_quant_method(module: nn.Module) -> None:
@@ -193,9 +185,9 @@ def setup_moe_comm_and_quant_method(module: nn.Module) -> None:
 
 
 class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
-    @staticmethod
-    def _active_dp_size(dp_group) -> int:
-        return dp_group.world_size - len(dp_group.dead_dp_ranks)
+    _mega_moe_precommit_capture = False
+    _mega_moe_precommit_capture_done = False
+    _capture_bootstrap_mapping: torch.Tensor | None = None
 
     def _is_mega_moe_restore(self, request: ReconfigureDistributedRequest) -> bool:
         if not getattr(request, "operation_id", ""):
@@ -213,7 +205,7 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
             and config.lora_config is None
             and getattr(config, "speculative_config", None) is None
             and comm.mega_moe_quant_type in (QuantType.NONE, QuantType.W8A8)
-            and self._active_dp_size(dp_group) < request.new_data_parallel_size
+            and request.new_data_parallel_size == dp_group.world_size
             and request.new_data_parallel_size * parallel.tensor_parallel_size
             == state.buffer.ep_world_size
             == get_mc2_group().world_size
@@ -232,85 +224,21 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
             raise RuntimeError("MegaMoe restore requires graph-stable routing and a live symmetric buffer")
         return comm
 
-    def start_async(self, execute_method: str, *args, **kwargs) -> str:
-        """Arm EPLB suppression before background MegaMoe preparation starts.
-
-        ``start_async`` runs synchronously on the worker command loop between
-        model executions. Setting the flag here ensures every old rank sees it
-        before the next serving step can reach periodic EPLB rearrangement.
-        """
-        suppression_armed = False
-        if (
-            execute_method == "prepare_reconfiguration"
-            and args
-            and isinstance(args[0], ReconfigureDistributedRequest)
-            and self._is_mega_moe_restore(args[0])
-        ):
-            self._set_eplb_suppressed(True)
-            self._capture_eplb_suppression_operation_id = args[0].operation_id
-            suppression_armed = True
-        try:
-            return super().start_async(execute_method, *args, **kwargs)
-        except BaseException:
-            if suppression_armed:
-                self._set_eplb_suppressed(False)
-                self._capture_eplb_suppression_operation_id = None
-            raise
-
-    @staticmethod
-    def _capture_key(operation_id: str, name: str) -> str:
-        return f"elastic_capture/{operation_id}/bootstrap/{name}"
-
-    @staticmethod
-    def _capture_store(reconfig_request: ReconfigureDistributedRequest):
-        return get_cached_tcp_store_client(
-            reconfig_request.new_data_parallel_master_ip,
-            reconfig_request.coord_store_port,
-        )
-
-    def _synchronize_capture_mapping_setup(self, store, operation_id: str, target_dp_size: int) -> None:
-        """Wait for every target rank before initializing target MC2 communication."""
-        # Every TP Worker must finish mapping setup before target MC2 creation.
-        # Old ranks arrive after draining; new ranks arrive after mapping setup.
-        parallel = self.worker.vllm_config.parallel_config
-        rank = parallel.data_parallel_rank * parallel.world_size + self.worker.rank
-        ready_keys = [
-            self._capture_key(operation_id, f"mapping/ready/{rank}")
-            for rank in range(target_dp_size * parallel.world_size)
-        ]
-        store.set(self._capture_key(operation_id, f"mapping/ready/{rank}"), b"1")
-        store.wait(ready_keys)
-        logger.info("[Elastic EP] MegaMoe mapping rendezvous completed: rank=%s", rank)
-
-    def _publish_capture_decision(
-        self,
-        reconfig_request: ReconfigureDistributedRequest,
-        old_dp_size: int,
-    ) -> bool:
-        self._mega_moe_precommit_capture = self._is_mega_moe_restore(reconfig_request)
+    def _publish_capture_decision(self, request: ReconfigureDistributedRequest) -> bool:
         self._capture_bootstrap_mapping = None
-        enabled = self._mega_moe_precommit_capture
-        operation_id = getattr(reconfig_request, "operation_id", "")
-        if not operation_id:
-            return False
-        store = self._capture_store(reconfig_request)
-        store.set(
-            self._capture_key(operation_id, "enabled"),
-            b"1" if enabled else b"0",
-        )
-        store.set(
-            self._capture_key(operation_id, "old_dp_size"),
-            str(old_dp_size).encode(),
-        )
-        self._capture_old_dp_size = old_dp_size
-        return enabled
-
-    def _read_capture_decision(self, store, operation_id: str) -> bool:
-        enabled = store.get(self._capture_key(operation_id, "enabled")) == b"1"
-        self._mega_moe_precommit_capture = enabled
-        self._mega_moe_precommit_capture_done = False
-        self._capture_old_dp_size = int(store.get(self._capture_key(operation_id, "old_dp_size")).decode())
-        return enabled
+        self._mega_moe_precommit_capture = self._is_mega_moe_restore(request)
+        if self._mega_moe_precommit_capture:
+            # WorkerSentinel.scale_down suppresses EPLB until commit succeeds.
+            if not self.worker.model_runner.eep_eplb_suppressed:
+                raise RuntimeError("MegaMoe restore requires EPLB suppressed by fault recovery")
+            dp_group = get_dp_group()
+            live = set(range(dp_group.world_size)) - dp_group.dead_dp_ranks
+            if sorted(live) != sorted(request.existing_dp_ranks or []):
+                raise ValueError("MegaMoe restore membership differs from the surviving DP ranks")
+        if getattr(request, "operation_id", ""):
+            store = get_cached_tcp_store_client(request.new_data_parallel_master_ip, request.coord_store_port)
+            store.set(capture_enabled_key(request.operation_id), b"1" if self._mega_moe_precommit_capture else b"0")
+        return self._mega_moe_precommit_capture
 
     @contextmanager
     def _weight_transfer(self):
@@ -319,19 +247,15 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
             yield partial(
                 ascend_batch_transfer_weights,
                 stream=stream,
-                include_expert_weights=getattr(self, "_mega_moe_precommit_capture", False),
+                include_expert_weights=self._mega_moe_precommit_capture,
             )
         finally:
             # Preparation can overlap serving on other streams.
             stream.synchronize()
 
     def supports_precommit_graph_capture(self, operation_id: str) -> bool:
-        request = getattr(self, "reconfig_request", None)
-        return bool(
-            getattr(self, "_mega_moe_precommit_capture", False)
-            and request is not None
-            and request.operation_id == operation_id
-        )
+        request = self.reconfig_request
+        return bool(self._mega_moe_precommit_capture and request is not None and request.operation_id == operation_id)
 
     @staticmethod
     def _materialize_hccl_group(
@@ -353,12 +277,16 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
             comm_name,
         )
 
-    def materialize_new_communication_groups(self) -> None:
-        """Materialize the target MC2 communicator before MegaMoe graph capture."""
-        mc2_group = get_standby_mc2_group()
-        if mc2_group is None:
-            mc2_group = get_mc2_group()
-        self._materialize_hccl_group(mc2_group, "MC2")
+    def _create_standby_mc2(self, request: ReconfigureDistributedRequest | None = None):
+        parallel = self.worker.vllm_config.parallel_config
+        size = request.new_data_parallel_size if request else parallel.data_parallel_size
+        create_ascend_standby_groups(
+            new_dp_size=size,
+            new_world_size_across_dp=parallel.world_size * size,
+            master_ip=request.new_data_parallel_master_ip if request else parallel.data_parallel_master_ip,
+            coord_store_port=request.coord_store_port if request else parallel._coord_store_port,
+        )
+        return get_standby_mc2_group()
 
     def _set_eplb_suppressed(self, suppressed: bool) -> None:
         """Pause the complete EPLB controller during MegaMoe reconfiguration."""
@@ -369,19 +297,6 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
                 "[Elastic EP] EPLB %s MegaMoe elastic scaling transition",
                 "disabled during" if suppressed else "re-enabled after",
             )
-
-    def _drain_async_eplb(self) -> None:
-        """Finish an already-started async EPLB cycle before MegaMoe collectives.
-
-        ``eep_eplb_suppressed`` prevents the serving loop from starting another
-        EPLB cycle, but a cycle that was scheduled just before suppression may
-        still be transferring expert weights. All existing ranks call this
-        method only after serving collectives have been drained, so the EPLB
-        group's coordinated stop cannot race with MegaMoe context update.
-        """
-        eplb_state = self.worker.model_runner.eplb_state
-        if eplb_state is not None:
-            eplb_state.drain_async()
 
     @staticmethod
     def _synchronize_capture_context_rendezvous(
@@ -399,85 +314,35 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         )
 
     def broadcast_expert_mapping(self) -> None:
-        if not getattr(self, "_mega_moe_precommit_capture", False):
+        if not self._mega_moe_precommit_capture:
             super().broadcast_expert_mapping()
             return
 
-        standby_dp_group = get_standby_dp_group()
-        if standby_dp_group is None:
-            raise RuntimeError("Standby DP group is not initialized")
-
-        model_runner = self.worker.model_runner
-        eplb_state = model_runner.eplb_state
-        if eplb_state is None:
-            raise RuntimeError("MegaMoe pre-commit capture requires EPLB state")
-
-        model_config = model_runner.model_config
-        model_state = eplb_state.model_states[hash_config_cached(model_config)]
-        physical_to_logical = model_state.physical_to_logical_map
+        group = get_standby_dp_group()
         request = self.reconfig_request
-        assert request is not None
-        dp_group = get_dp_group()
-        old_dp_size = self._active_dp_size(dp_group)
-        assert old_dp_size == self._capture_old_dp_size
-        assert request.new_data_parallel_size == dp_group.world_size
-        existing = request.existing_dp_ranks
-        if existing is None:
-            existing = list(range(old_dp_size))
-
-        # FT preserves physical slots. Clone the live table and fill only the
-        # holes with the actual weight sender's mapping; serving stays untouched.
-        bootstrap_mapping = physical_to_logical.clone()
-        rank_slots = bootstrap_mapping.view(physical_to_logical.shape[0], dp_group.world_size, -1)
-        for rank, source in _weight_senders(existing, request.new_data_parallel_size).items():
-            rank_slots[:, rank].copy_(rank_slots[:, source])
-        self._capture_bootstrap_mapping = bootstrap_mapping
-        upstream_elastic_execute.broadcast_expert_mapping(
-            physical_to_logical=bootstrap_mapping,
-            dp_group=standby_dp_group,
-            src_rank=self._mapping_source_rank,
-            device=self.worker.device,
+        assert group is not None and request is not None and request.existing_dp_ranks
+        mapping = None
+        if group.rank_in_group == self._mapping_source_rank:
+            runner = self.worker.model_runner
+            state = runner.eplb_state.model_states[hash_config_cached(runner.model_config)]
+            # Fill only the holes with the sender's placement. Serving keeps
+            # its original mapping until the target groups have been activated.
+            mapping = state.physical_to_logical_map.clone()
+            slots = mapping.view(mapping.shape[0], group.world_size, -1)
+            for rank, source in upstream_elastic_execute._weight_senders(
+                request.existing_dp_ranks, group.world_size
+            ).items():
+                slots[:, rank].copy_(slots[:, source])
+        self._capture_bootstrap_mapping = upstream_elastic_execute.broadcast_expert_mapping(
+            physical_to_logical=mapping, dp_group=group, src_rank=self._mapping_source_rank, device=self.worker.device
         )
 
     def prepare_reconfiguration(self, reconfig_request: ReconfigureDistributedRequest, use_all2all: bool) -> None:
-        # Let upstream prepare world / DP / EP / EPLB and weight transfer, then
-        # add the Ascend-specific MC2 standby group used at commit time.
-        old_dp_size = self._active_dp_size(get_dp_group())
-        operation_id = getattr(reconfig_request, "operation_id", "")
-        suppression_prearmed = bool(
-            operation_id and getattr(self, "_capture_eplb_suppression_operation_id", None) == operation_id
-        )
-        use_precommit_capture = self._publish_capture_decision(
-            reconfig_request,
-            old_dp_size,
-        )
-        if use_precommit_capture and not suppression_prearmed:
-            # Normal inference continues throughout pre-commit preparation.
-            # Stop the complete EPLB controller so no load collective, async
-            # commit, or weight rearrangement can overlap the target MegaMoe/MC2
-            # context update.
-            self._set_eplb_suppressed(True)
-            self._capture_eplb_suppression_operation_id = reconfig_request.operation_id
-        elif not use_precommit_capture and suppression_prearmed:
-            self._set_eplb_suppressed(False)
-            self._capture_eplb_suppression_operation_id = None
+        capture = self._publish_capture_decision(reconfig_request)
         super().prepare_reconfiguration(reconfig_request, use_all2all)
-        if use_precommit_capture:
-            # Standby groups and weight transfer are safe on the dedicated
-            # preparation thread. Mapping broadcast, lazy MC2 creation, and
-            # MegaMoe symmetric-buffer update_group issue target-topology NPU
-            # collectives and are finalized separately after EngineCore has
-            # drained serving collectives on every old rank.
-            return
-
-        create_ascend_standby_groups(
-            new_dp_size=reconfig_request.new_data_parallel_size,
-            new_world_size_across_dp=(
-                self.worker.vllm_config.parallel_config.world_size * reconfig_request.new_data_parallel_size
-            ),
-            master_ip=reconfig_request.new_data_parallel_master_ip,
-            coord_store_port=reconfig_request.coord_store_port,
-        )
+        # For graph reuse, delay MC2 until every serving rank has drained.
+        if not capture:
+            self._create_standby_mc2(reconfig_request)
 
     def _prepare_standby_groups(self, reconfig_request: ReconfigureDistributedRequest, use_all2all: bool) -> None:
         super()._prepare_standby_groups(reconfig_request, use_all2all)
@@ -510,30 +375,12 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
             raise RuntimeError(
                 f"MegaMoe pre-commit operation mismatch: expected={reconfig_request.operation_id}, got={operation_id}"
             )
-        if not getattr(self, "_mega_moe_precommit_capture", False):
+        if not self._mega_moe_precommit_capture:
             raise RuntimeError("MegaMoe pre-commit finalization was not prepared")
 
-        self._drain_async_eplb()
-        # Pair with receive_expert_mapping on the independently launched
-        # ranks. This broadcast must not overlap the active serving
-        # metadata all-reduce on only a subset of old ranks.
+        self.worker.model_runner.eplb_state.drain_async()
         self.broadcast_expert_mapping()
-        self._synchronize_capture_mapping_setup(
-            self._capture_store(reconfig_request), operation_id, reconfig_request.new_data_parallel_size
-        )
-        create_ascend_standby_groups(
-            new_dp_size=reconfig_request.new_data_parallel_size,
-            new_world_size_across_dp=(
-                self.worker.vllm_config.parallel_config.world_size * reconfig_request.new_data_parallel_size
-            ),
-            master_ip=reconfig_request.new_data_parallel_master_ip,
-            coord_store_port=reconfig_request.coord_store_port,
-        )
-        # Lazy HCCL construction and MegaMoe context update are both
-        # target-group collectives. Keep them in the same drained phase so
-        # old and new ranks enter them in one deterministic order.
-        self.materialize_new_communication_groups()
-        group = get_standby_mc2_group()
+        group = self._prepare_capture_mc2(get_standby_ep_group(), reconfig_request)
         comm = self._mega_moe_comm()
         comm.mega_moe_capture_state.update_context(group)
         self._synchronize_capture_context_rendezvous(group, "existing MegaMoe")
@@ -546,8 +393,10 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
             existing = list(range(old_dp_size))
         self._mapping_source_rank = existing[0]
         if group.rank_in_group == self._mapping_source_rank:
-            group.tcp_store_group.store.set(_EXISTING_DP_RANKS_KEY, msgspec.msgpack.encode(existing))
-        senders = _weight_senders(existing, new_dp_size)
+            group.tcp_store_group.store.set(
+                upstream_elastic_execute._EXISTING_DP_RANKS_KEY, msgspec.msgpack.encode(existing)
+            )
+        senders = upstream_elastic_execute._weight_senders(existing, new_dp_size)
         model = self.worker.model_runner.get_model()
         with self._weight_transfer() as transfer:
             for rank, sender in senders.items():
@@ -558,11 +407,11 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         group = get_dp_group()
         assert isinstance(group, StatelessGroupCoordinator)
         existing = msgspec.msgpack.decode(
-            group.tcp_store_group.store.get(_EXISTING_DP_RANKS_KEY),
+            group.tcp_store_group.store.get(upstream_elastic_execute._EXISTING_DP_RANKS_KEY),
             type=list[int],
         )
         self._mapping_source_rank = existing[0]
-        sender = _weight_senders(existing, group.world_size)[group.rank_in_group]
+        sender = upstream_elastic_execute._weight_senders(existing, group.world_size)[group.rank_in_group]
         model = self.worker.model_runner.get_model()
         expert_weights = [module.get_expert_weights() for module in model.modules() if is_moe_layer(module)]
         with self._weight_transfer() as transfer:
@@ -671,7 +520,7 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         model_config = model_runner.model_config
         model_state = eplb_state.model_states[hash_config_cached(model_config)]
         assert model_state.physical_to_logical_map.shape[1] == num_physical_experts
-        bootstrap_mapping = getattr(self, "_capture_bootstrap_mapping", None)
+        bootstrap_mapping = self._capture_bootstrap_mapping
         if bootstrap_mapping is None:
             raise RuntimeError("MegaMoe scale-up cannot commit without a bootstrap expert mapping")
         if bootstrap_mapping.shape != model_state.physical_to_logical_map.shape:
@@ -689,15 +538,9 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         num_logical_experts = model_state.logical_replica_count.shape[1]
         parallel_config = self.worker.vllm_config.parallel_config
         parallel_config.eplb_config.num_redundant_experts = num_physical_experts - num_logical_experts
-        # FT preserves capacity, weight storage and layer-state bindings.
-        # Install the restored placement without re-registering those objects.
-
-        # The new ranks received exact copies of their source ranks' expert
-        # tensors during background preparation. Commit the matching mapping
-        # only after the target groups become active, then refresh the
-        # graph-stable Ascend routing tables in place.
+        # The target groups are active. update_mapping refreshes captured
+        # routing tables in place to match the copies sent to joining ranks.
         eplb_state.update_mapping(model_config, bootstrap_mapping)
-        refresh_model_routing_tables(model_state)
 
         if self._prepared_eplb_communicator is None:
             raise RuntimeError("Standby EPLB communicator was not prepared")
@@ -745,7 +588,7 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
             eplb_state.start_async_loop()
 
     def commit_scale_up(self, is_existing_worker: bool) -> None:
-        if getattr(self, "_mega_moe_precommit_capture", False):
+        if self._mega_moe_precommit_capture:
             self._commit_mega_moe_restore(is_existing_worker)
             return
 
@@ -789,64 +632,43 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         assert ep_group is not None
         self._materialize_hccl_group(ep_group, "EP")
 
+    def _prepare_capture_mc2(self, target_ep, request: ReconfigureDistributedRequest | None = None):
+        # The freshly prepared EP group spans all target DP x TP workers.
+        # Old ranks use standby EP, joiners already have it as their active EP.
+        torch.distributed.barrier(group=target_ep.cpu_group)
+        group = self._create_standby_mc2(request)
+        if request is None:
+            self._activate_ascend_standby_groups()
+        self._materialize_hccl_group(group, "MC2")
+        return group
+
     def prepare_new_worker(self) -> None:
         parallel_config = self.worker.vllm_config.parallel_config
-        store = None
-        operation_id = ""
-        use_precommit_capture = False
         self._mega_moe_precommit_capture = False
+        self._mega_moe_precommit_capture_done = False
         if SUPPORTS_FAULT_SCALE_UP and parallel_config.data_parallel_external_lb:
             store = get_cached_tcp_store_client(
                 parallel_config.data_parallel_master_ip, parallel_config._coord_store_port
             )
             operation_id = store.get(ExternalElasticEPScaleCoordinator.key("current_epoch")).decode()
-            use_precommit_capture = self._read_capture_decision(store, operation_id)
+            self._mega_moe_precommit_capture = store.get(capture_enabled_key(operation_id)) == b"1"
         self._receive_scale_up_weights()
-        if not use_precommit_capture:
-            # Existing workers create this group after their upstream
-            # preparation. The new worker follows prepare_new_worker instead,
-            # so it must join the same stateless MC2 creation here.
-            create_ascend_standby_groups(
-                new_dp_size=parallel_config.data_parallel_size,
-                new_world_size_across_dp=(parallel_config.world_size * parallel_config.data_parallel_size),
-                master_ip=parallel_config.data_parallel_master_ip,
-                coord_store_port=parallel_config._coord_store_port,
-            )
+        if not self._mega_moe_precommit_capture:
+            self._create_standby_mc2()
             return
 
-        assert store is not None
-
-        # Receive the mapping without installing MoE communication methods yet:
-        # get_hccl_comm_name must not run until every target MC2 rank enters the
-        # materialization rendezvous below.
+        # Install the mapping before MoE setup can lazily initialize MC2.
         mapping = super().receive_expert_mapping()
         self.worker.model_runner.setup_eplb_from_mapping(mapping)
         self._set_eplb_suppressed(True)
-        self._capture_eplb_suppression_operation_id = operation_id
-
-        self._synchronize_capture_mapping_setup(store, operation_id, parallel_config.data_parallel_size)
-
-        # New ranks install the final-size group early so graph capture can use
-        # it before commit. The mapping rendezvous above ensures all target
-        # ranks enter this stateless group only after device-side mapping setup.
-        create_ascend_standby_groups(
-            new_dp_size=parallel_config.data_parallel_size,
-            new_world_size_across_dp=(parallel_config.world_size * parallel_config.data_parallel_size),
-            master_ip=parallel_config.data_parallel_master_ip,
-            coord_store_port=parallel_config._coord_store_port,
-        )
-        self._activate_ascend_standby_groups()
-
-        self.materialize_new_communication_groups()
-
+        self._prepare_capture_mc2(get_ep_group())
         moe_modules = [module for module in self.worker.get_model().modules() if is_moe_layer(module)]
         if not moe_modules:
             raise RuntimeError("MegaMoe pre-commit capture requires at least one MoE layer")
-
         self._prepare_new_mega_moe_capture(moe_modules)
 
     def warmup_new_worker(self) -> None:
-        if not getattr(self, "_mega_moe_precommit_capture", False):
+        if not self._mega_moe_precommit_capture:
             return
         # Remote ranks stay masked while new ranks capture without serving DP sync.
         with skip_dp_coordination():
@@ -879,7 +701,7 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
                 retired_mc2 = self._activate_ascend_standby_groups()
                 retired = (*retired, retired_mc2) if retired_mc2 is not None else retired
             else:
-                if not getattr(self, "_mega_moe_precommit_capture_done", False):
+                if not self._mega_moe_precommit_capture_done:
                     raise RuntimeError("New-rank MegaMoe capture has not completed")
                 retired = None
 
@@ -899,7 +721,6 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
             self._synchronize_capture_context_rendezvous(group, "MegaMoe commit")
             self._resume_async_eplb_from_bootstrap()
             self._set_eplb_suppressed(False)
-            self._capture_eplb_suppression_operation_id = None
             self._capture_bootstrap_mapping = None
             if retired is not None:
                 self._start_group_cleanup(retired)

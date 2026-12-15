@@ -351,10 +351,6 @@ class NPUWorker(GPUWorker):
         """Share the Worker-owned progress storage before EngineCore starts serving."""
         return self.model_runner._elastic_ep_dp_state.share()
 
-    def handle_ft_command(self, ft_request):
-        assert self.worker_sentinel is not None
-        return self.worker_sentinel.handle_command(ft_request)
-
     def uninstall_static_kernel(self):
         import fcntl
         import os
@@ -1083,7 +1079,7 @@ class NPUWorker(GPUWorker):
             empty_cache_context = nullcontext()
 
         with context, empty_cache_context, set_current_vllm_config(self.vllm_config):
-            self.model_runner.load_model(load_dummy_weights)
+            self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner

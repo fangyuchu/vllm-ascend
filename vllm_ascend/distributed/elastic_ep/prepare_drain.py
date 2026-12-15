@@ -25,7 +25,6 @@ class AscendPrepareDrain:
         # Extend only this old-rank operation; other platforms keep the base path.
         scaling_state._prepare_workers = self.prepare_workers
         self.draining = False
-        self._quiesced = False
         self._catch_up = False
         self._result_future: Future[Any] | None = None
         self._dummy_future: Future[Any] | None = None
@@ -91,6 +90,7 @@ class AscendPrepareDrain:
             and state.state is ScaleUpExistingEngineState.PREPARE
             and self._workers_prepared
             and self._capture_enabled is True
+            and self.engine.deferred_step is None
             and not self.draining
         )
 
@@ -144,37 +144,22 @@ class AscendPrepareDrain:
         # Count submitted dummy work even before its Worker publishes an epoch.
         pending = bool(batch_queue) or self._dummy_future is not None
         entered, completed = self._worker_progress()
-        local = torch.tensor([entered, completed, int(pending)], dtype=torch.int64)
-        group = self.state.old_dp_group
-        gathered = [torch.empty_like(local) for _ in range(group.size())]
-        torch.distributed.all_gather(gathered, local, group=group)
-        states = [value.tolist() for value in gathered]
-        target = max(value[0] for value in states)
+        # completed <= entered on each Worker. Equal extrema prove that every
+        # Worker has completed the same collective, including the slowest TP peer.
+        progress = torch.tensor([entered, -completed, int(pending)], dtype=torch.int64, device="cpu")
+        torch.distributed.all_reduce(progress, op=torch.distributed.ReduceOp.MAX, group=self.state.old_dp_group)
+        target, neg_slowest, any_pending = progress.tolist()
         self._catch_up = not pending and entered < target
         if self._catch_up:
             self.engine.engines_running = True
-        if all(started == target and finished == target and queued == 0 for started, finished, queued in states):
-            self._catch_up = False
-            return True
-        logger.info_once(
-            "[Elastic EP] Waiting for a common DP batch boundary: local_epoch=%s/%s, "
-            "target_epoch=%s, local_pending_batches=%s, catch_up_dummy=%s",
-            completed,
-            entered,
-            target,
-            len(batch_queue) if batch_queue is not None else 0,
-            self._catch_up,
-        )
-        return False
+        return target == -neg_slowest and not any_pending
 
     def progress(self) -> bool:
         if not self.draining:
             self.engine.engines_running = True
             return False
-        if not self._quiesced:
-            if not self._progress_boundary():
-                return False
-            self._quiesced = True
+        if not self._progress_boundary():
+            return False
         try:
             self.state._collective_rpc("elastic_ep_execute", args=("finalize_precommit_prepare", self._operation_id))
         finally:

@@ -165,19 +165,6 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         backend = device_group._get_backend(torch.device("npu"))
         self.moe_all_to_all_group_name = backend.get_hccl_comm_name(local_rank)
 
-    def _get_dispatch_quant_mode(
-        self,
-        token_dispatch_input: MoETokenDispatchInput,
-    ) -> int:
-        comm_quant_mode = token_dispatch_input.quant.comm_quant_mode
-        if comm_quant_mode is not None:
-            return comm_quant_mode
-        if token_dispatch_input.quant.dispatch_with_quant:
-            if self.need_shared_expert_args and token_dispatch_input.quant.is_mxfp:
-                return 4
-            return 2
-        return 0
-
     def get_dispatch_mc2_kwargs(
         self,
         token_dispatch_input: MoETokenDispatchInput,
@@ -187,12 +174,18 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         topk_ids = token_dispatch_input.topk_ids
         expert_map = token_dispatch_input.routing.expert_map
         global_redundant_expert_num = token_dispatch_input.routing.global_redundant_expert_num
+        comm_quant_mode = token_dispatch_input.quant.comm_quant_mode
 
         assert expert_map is not None, "expert_map is required for MC2 token dispatch."
         # NOTE: quant_mode differs by quant feature:
         # - Legacy int communication quantization uses quant_mode=2.
         # - A5 MXFP communication uses quant_mode=4.
-        quant_mode = self._get_dispatch_quant_mode(token_dispatch_input)
+        if comm_quant_mode is not None:
+            quant_mode = comm_quant_mode
+        elif token_dispatch_input.quant.dispatch_with_quant:
+            quant_mode = 4 if self.need_shared_expert_args and token_dispatch_input.quant.is_mxfp else 2
+        else:
+            quant_mode = 0
         self.moe_expert_num = len(expert_map) + global_redundant_expert_num
         expert_token_nums_type = _get_expert_token_nums_type(token_dispatch_input)
         kwargs_mc2 = {

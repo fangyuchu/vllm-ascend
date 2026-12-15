@@ -8,9 +8,10 @@ from vllm_ascend.distributed.parallel_state import register_stateless_group_rank
 
 
 def ep_to_mc2_ranks(ep_ranks: list[int], mc2_ranks: list[int]) -> list[int]:
-    if len(set(ep_ranks)) != len(ep_ranks) or sorted(ep_ranks) != sorted(mc2_ranks):
+    positions = {rank: index for index, rank in enumerate(mc2_ranks)}
+    if len(positions) != len(mc2_ranks) or len(ep_ranks) != len(positions) or set(ep_ranks) != positions.keys():
         raise ValueError("MegaMoe requires identical EP and MC2 rank sets")
-    return [mc2_ranks.index(rank) for rank in ep_ranks]
+    return [positions[rank] for rank in ep_ranks]
 
 
 class MegaMoeCaptureState:
@@ -19,7 +20,7 @@ class MegaMoeCaptureState:
             raise ValueError("MegaMoe capture requires fixed local expert capacity")
         self.buffer = buffer
         self.num_local_experts = num_local_experts
-        self.rank_map = torch.tensor(rank_map, dtype=torch.int64, device=buffer.context.device)
+        self.expert_map = torch.empty(buffer.num_experts, dtype=torch.int32, device=buffer.context.device)
         self.set_rank_map(rank_map)
         self.capture_active = torch.zeros((), dtype=torch.bool, device=buffer.context.device)
         self.capture_experts: torch.Tensor | None = None
@@ -28,15 +29,16 @@ class MegaMoeCaptureState:
     def set_rank_map(self, rank_map: list[int]) -> None:
         if sorted(rank_map) != list(range(self.buffer.ep_world_size)):
             raise ValueError("MegaMoe rank map must be a full physical-rank permutation")
-        self.rank_map.copy_(torch.tensor(rank_map, dtype=self.rank_map.dtype, device=self.rank_map.device))
+        # Expand once per topology change. Replayed graphs keep the same address
+        # even when an identity mapping becomes a permutation after recovery.
+        experts = torch.arange(self.buffer.num_experts, dtype=torch.int32, device="cpu")
+        self.expert_map.copy_(experts.view(-1, self.num_local_experts)[rank_map].flatten())
 
     def route(self, topk_ids: torch.Tensor) -> torch.Tensor:
         # EPLB counts are recorded before this conversion, in EP order.
         # Only the fused communication operator consumes MC2 physical IDs.
-        ids = topk_ids.to(torch.int64)
-        ranks = torch.div(ids.clamp_min(0), self.num_local_experts, rounding_mode="floor")
-        physical = self.rank_map[ranks] * self.num_local_experts + ids.remainder(self.num_local_experts)
-        physical = torch.where(ids >= 0, physical, ids).to(torch.int32)
+        ids = topk_ids.to(torch.int32)
+        physical = torch.where(ids >= 0, self.expert_map[ids.clamp_min(0)], ids)
         if self.capture_experts is not None:
             rows = torch.arange(ids.shape[0], device=ids.device).unsqueeze(1)
             cols = torch.arange(ids.shape[1], device=ids.device).unsqueeze(0)

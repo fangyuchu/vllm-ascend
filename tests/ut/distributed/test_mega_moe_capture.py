@@ -29,7 +29,7 @@ def test_middle_rank_routing_and_capture_switch_preserve_storage():
     torch.testing.assert_close(state.route(ids), expected)
     state.buffer.rank_id = 2
     state.prepare_capture(topk=4)
-    addresses = (state.buffer.mask_buffer.data_ptr(), state.rank_map.data_ptr(), state.capture_active.data_ptr())
+    addresses = (state.buffer.mask_buffer.data_ptr(), state.expert_map.data_ptr(), state.capture_active.data_ptr())
     captured = state.route(ids)
     assert state.buffer.mask_buffer.tolist() == [1, 1, 0, 1]
     assert ((captured >= 8) & (captured < 12)).all()
@@ -39,13 +39,13 @@ def test_middle_rank_routing_and_capture_switch_preserve_storage():
     assert not state.buffer.mask_buffer.any()
     assert addresses == (
         state.buffer.mask_buffer.data_ptr(),
-        state.rank_map.data_ptr(),
+        state.expert_map.data_ptr(),
         state.capture_active.data_ptr(),
     )
     # The previously new worker becomes a survivor in another restore cycle.
     state.set_rank_map([0, 3, 2, 1])
     torch.testing.assert_close(state.route(ids)[0], torch.tensor([0, 12, 8, 4], dtype=torch.int32))
-    assert state.rank_map.data_ptr() == addresses[1]
+    assert state.expert_map.data_ptr() == addresses[1]
     assert not state.capture_active
 
 

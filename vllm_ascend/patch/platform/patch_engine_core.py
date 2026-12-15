@@ -18,9 +18,11 @@ import vllm.v1.engine.core as _engine_core_mod
 from vllm.v1.engine.core import EngineCoreProc
 
 from vllm_ascend.ascend_config import init_ascend_config
+from vllm_ascend.distributed.elastic_ep import SUPPORTS_FAULT_SCALE_UP
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceDPEngineCoreProc, _balance_scheduling_enabled
 from vllm_ascend.patch.platform.patch_dyntra_lb_core import DyntraLBDPEngineCoreProc, _get_dyntra_lb_config
 from vllm_ascend.patch.platform.patch_dyntra_lb_core import _print_rank_0 as dyntra_print_rank_0
+from vllm_ascend.patch.platform.patch_elastic_ep import AscendElasticDPEngineCoreProc
 
 _PATCHED = False
 
@@ -28,6 +30,7 @@ _OriginalRunEngineCore = EngineCoreProc.run_engine_core
 
 
 def _patch_dp_engine_core_proc(vllm_config, dp_rank: int):
+    parallel = getattr(vllm_config, "parallel_config", None)
     dyntra_lb_config = _get_dyntra_lb_config(vllm_config)
     if dyntra_lb_config.enabled:
         dyntra_print_rank_0(
@@ -38,6 +41,8 @@ def _patch_dp_engine_core_proc(vllm_config, dp_rank: int):
         _engine_core_mod.DPEngineCoreProc = DyntraLBDPEngineCoreProc
     elif _balance_scheduling_enabled(vllm_config):
         _engine_core_mod.DPEngineCoreProc = BalanceDPEngineCoreProc
+    elif SUPPORTS_FAULT_SCALE_UP and parallel and parallel.enable_elastic_ep and parallel.enable_fault_tolerance:
+        _engine_core_mod.DPEngineCoreProc = AscendElasticDPEngineCoreProc
 
 
 def _run_engine_core_patch_func(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):

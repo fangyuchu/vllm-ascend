@@ -16,10 +16,9 @@ from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import sync_cudagraph_and_dp_padding
 
-from vllm_ascend.distributed.elastic_ep import SUPPORTS_FAULT_SCALE_UP
+from vllm_ascend.distributed.elastic_ep import SUPPORTS_FAULT_SCALE_UP, capture_enabled_key
 from vllm_ascend.distributed.elastic_ep.dp_collective import (
     WorkerDPCollectiveState,
-    install_dp_collective_tracking,
     needs_worker_progress,
     open_worker_state,
     track_dp_collectives,
@@ -62,14 +61,12 @@ def test_commit_keeps_requests_only_for_prepared_mega_restore(monkeypatch, phase
     from vllm.distributed.elastic_ep.external_elastic_ep import _PreparedExternalElasticEPScale
     from vllm.v1.engine import ReconfigureDistributedRequest, ReconfigureRankType
 
-    from vllm_ascend.distributed.elastic_ep.elastic_execute import AscendElasticEPScalingExecutor
     from vllm_ascend.patch.platform import patch_elastic_ep
 
     store = torch.distributed.HashStore()
-    key = AscendElasticEPScalingExecutor._capture_key
-    store.set(key("previous", "enabled"), b"1")
+    store.set(capture_enabled_key("previous"), b"1")
     if phase != "missing":
-        store.set(key("current", "enabled"), b"0" if phase == "fallback" else b"1")
+        store.set(capture_enabled_key("current"), b"0" if phase == "fallback" else b"1")
     scale_down = phase == "scale-down"
     bootstrap = ReconfigureDistributedRequest(
         new_data_parallel_size=3 if scale_down else 4,
@@ -102,12 +99,11 @@ def test_commit_keeps_requests_only_for_prepared_mega_restore(monkeypatch, phase
 @pytest.mark.parametrize(
     "ready,counts,running,ft_paused",
     [
-        (None, [0, 0, 0], False, None),
-        (None, [0, 0, 2], True, None),
-        (True, [0, 0, 3], True, None),
-        (False, [0, 1, 0], True, None),
-        (False, [0, 3, 0], False, None),
-        (False, [1, 0, 0], True, None),
+        (None, [0, 0, 2], True, False),
+        (True, [0, 0, 3], True, False),
+        (False, [0, 1, 0], True, False),
+        (False, [0, 3, 0], False, False),
+        (False, [1, 0, 0], True, False),
         (None, [0, 0, 0], True, False),  # FT survivors normally keep stepping.
         (None, [1, 0, 0], True, True),  # A peer still has requests after pause consensus.
         (None, [0, 0, 0], False, True),  # Paused FT survivors stop when requests drain.
@@ -127,7 +123,7 @@ def test_prepare_consensus_and_ft_pause_use_normal_dp_sync(monkeypatch, ready, c
         dp_group=SimpleNamespace(size=lambda: 3),
         pending_pause=counts[1] > 0,
         ignore_start_dp_wave=bool(ft_paused),
-        enable_fault_tolerance=ft_paused is not None,
+        enable_fault_tolerance=True,
         ft_sentinel=SimpleNamespace(coordinator_disabled=True),
     )
 
@@ -137,7 +133,7 @@ def test_prepare_consensus_and_ft_pause_use_normal_dp_sync(monkeypatch, ready, c
         tensor.copy_(torch.tensor(counts))
 
     monkeypatch.setattr(patch_elastic_ep, "cpu_all_reduce_", reduce)
-    assert patch_elastic_ep._has_global_unfinished_reqs(engine, False) is running
+    assert patch_elastic_ep.AscendElasticDPEngineCoreProc._has_global_unfinished_reqs(engine, False) is running
     assert engine.ignore_start_dp_wave is (bool(ft_paused) or counts[1] == 3)
     if controller is not None:
         assert controller.begin.call_count == int(counts[2] == 3)
@@ -194,7 +190,6 @@ def test_local_capture_skips_dp_sync_but_preserves_required_tp_barrier(rank, tp_
     progress.tensor.fill_(17)
     runner = SimpleNamespace(_elastic_ep_dp_state=progress)
     run = track_dp_collectives(lambda self, **kwargs: sync_cudagraph_and_dp_padding(**kwargs))
-    install_dp_collective_tracking()
     tp_group = object()
     with (
         skip_dp_coordination(),
@@ -256,9 +251,9 @@ def test_serving_collective_aligns_joiner_epoch_and_preserves_failed_progress(mo
 
     progress = WorkerDPCollectiveState()
     runner = SimpleNamespace(_elastic_ep_dp_state=progress)
-    install_dp_collective_tracking()
     group = object.__new__(GroupCoordinator)
     group.rank_in_group = 0
+    group.world_size = 2
     group.cpu_group = object()
     group.cpu_timeout = None
     monkeypatch.setattr(dp_collective, "get_dp_group", lambda: group)
@@ -294,6 +289,7 @@ def drain_state(monkeypatch):
         progress = torch.tensor([5, 5], dtype=torch.int64)
         engine = SimpleNamespace(
             batch_queue=deque(),
+            deferred_step=None,
             _ascend_dp_collective_states=[progress],
             model_executor=SimpleNamespace(is_sleeping=False, execute_dummy_batch=MagicMock()),
             engines_running=False,
@@ -329,30 +325,34 @@ def test_pending_result_wait_keeps_engine_available_for_boundary_exchange(drain_
     engine.log_error_detail = lambda output: nullcontext()
     engine._process_aborts_queue = MagicMock()
     engine._attach_iteration_details = MagicMock()
+    engine._attach_weight_version = MagicMock()
     engine.scheduler = MagicMock()
     pending = Future()
     scheduled = object()
     engine.batch_queue.append((pending, scheduled, Future()))
     exchanges = []
 
-    def gather(outputs, local, **kwargs):
+    def reduce(local, op, group):
+        assert op == torch.distributed.ReduceOp.MAX and group is state.old_dp_group
         exchanges.append(local.tolist())
-        for output in outputs:
-            output.copy_(local)
 
-    monkeypatch.setattr(torch.distributed, "all_gather", gather)
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
     assert not drain.progress()  # Wait for old-rank consensus before draining.
     drain.begin()
     try:
-        assert patch_elastic_ep._step_with_batch_queue(engine) == (None, False)
+        assert patch_elastic_ep.AscendElasticDPEngineCoreProc.step_with_batch_queue(engine) == (None, False)
         assert len(engine.batch_queue) == 1
         assert not state._prepare_workers()  # Keep exchanging while result() waits.
-        assert exchanges == [[5, 5, 1]]
+        assert exchanges == [[5, -5, 1]]
         state._collective_rpc.assert_not_called()
     finally:
         pending.set_result({})
         drain._result_future.result(timeout=2)
-    assert patch_elastic_ep._step_with_batch_queue(engine) == (engine.scheduler.update_from_output.return_value, False)
+    assert patch_elastic_ep.AscendElasticDPEngineCoreProc.step_with_batch_queue(engine) == (
+        engine.scheduler.update_from_output.return_value,
+        False,
+    )
+    engine._attach_weight_version.assert_called_once_with(engine.scheduler.update_from_output.return_value)
     engine.scheduler.schedule.assert_not_called()
     engine.scheduler.update_from_output.assert_called_once_with(scheduled, {})
     engine._untimed_iteration_details.assert_called_once_with(scheduled)
@@ -373,21 +373,21 @@ def test_catch_up_dummy_wait_does_not_block_or_submit_twice(drain_state, monkeyp
     state.engine_core.model_executor.execute_dummy_batch = MagicMock(side_effect=lambda: release.wait(2))
     local_states = []
 
-    def gather(outputs, local, **kwargs):
+    def reduce(local, op, group):
+        assert op == torch.distributed.ReduceOp.MAX and group is state.old_dp_group
         local_states.append(local.tolist())
-        outputs[0].copy_(local)
-        outputs[1].copy_(torch.tensor([6, 6, 0]))
+        torch.maximum(local, torch.tensor([6, -6, 0]), out=local)
 
-    monkeypatch.setattr(torch.distributed, "all_gather", gather)
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
     drain.begin()
     assert not drain.progress()
-    patch_elastic_ep.DPEngineCoreProc.execute_dummy_batch(state.engine_core)
+    patch_elastic_ep.AscendElasticDPEngineCoreProc.execute_dummy_batch(state.engine_core)
     submitted = drain._dummy_future
     try:
         assert not drain.progress()
-        patch_elastic_ep.DPEngineCoreProc.execute_dummy_batch(state.engine_core)
+        patch_elastic_ep.AscendElasticDPEngineCoreProc.execute_dummy_batch(state.engine_core)
         assert drain._dummy_future is submitted
-        assert local_states[-1] == [5, 5, 1]
+        assert local_states[-1] == [5, -5, 1]
         state._collective_rpc.assert_not_called()
     finally:
         release.set()
@@ -403,11 +403,11 @@ def test_drain_waits_for_every_tp_worker_before_context_update(drain_state, monk
     sibling = torch.tensor([6, 5], dtype=torch.int64)
     state.engine_core._ascend_dp_collective_states.append(sibling)
 
-    def gather(outputs, local, **kwargs):
-        outputs[0].copy_(local)
-        outputs[1].copy_(torch.tensor([6, 6, 0]))
+    def reduce(local, op, group):
+        assert op == torch.distributed.ReduceOp.MAX and group is state.old_dp_group
+        torch.maximum(local, torch.tensor([6, -6, 0]), out=local)
 
-    monkeypatch.setattr(torch.distributed, "all_gather", gather)
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
     drain.begin()
     assert not drain.progress()
     assert not drain._catch_up
