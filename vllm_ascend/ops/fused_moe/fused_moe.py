@@ -209,7 +209,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             setup_moe_comm_method(
                 self.moe_config, self.quant_type, packed_weights=getattr(scheme, "deepgemm_packed_weights", None)
             )
-        if self.moe_config.deepgemm_mega_moe and (
+        if getattr(self.moe_config, "deepgemm_mega_moe", False) and (
             shared_expert_gate is not None or routed_input_transform is not None or routed_output_transform is not None
         ):
             raise ValueError("DeepGEMM shared and routed experts must use the same input without a gate")
@@ -222,7 +222,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 self.quant_type,
                 self._quant_method,
             )
-            if self.moe_config.deepgemm_mega_moe:
+            if getattr(self.moe_config, "deepgemm_mega_moe", False):
                 routed_experts._deepgemm_mega_moe_shared_experts = weakref.ref(self.ascend_shared_experts)
             # Weight loading runs after construction, so the shared expert
             # hands out a live payload that it fills in once both shared
