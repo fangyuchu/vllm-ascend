@@ -28,6 +28,8 @@ from .updatable_graph import (
 )
 
 _acl_graph_wrappers: weakref.WeakSet[Any] = weakref.WeakSet()
+
+
 _STREAM_RESOURCE_ERROR_CODE = "207008"
 _STREAM_RESOURCE_ERROR_MARKERS = (
     "insufficient_stream_resources",
@@ -95,10 +97,6 @@ class ACLGraphWrapper:
         for instance in list(_acl_graph_wrappers):
             instance.clear_graphs()
 
-    @classmethod
-    def get_graph_pool(cls):
-        return current_platform.get_global_graph_pool()
-
     def __init__(
         self,
         runnable: Callable,
@@ -125,7 +123,7 @@ class ACLGraphWrapper:
         self.is_debugging_mode = envs.VLLM_LOGGING_LEVEL == "DEBUG"
         self._runnable_str = str(runnable) if self.is_debugging_mode else None
 
-        self.graph_pool = ACLGraphWrapper.get_graph_pool()
+        self.graph_pool = current_platform.get_global_graph_pool()
 
         if cudagraph_options is None:
             cudagraph_options = CUDAGraphOptions()
@@ -156,7 +154,7 @@ class ACLGraphWrapper:
 
     def clear_graphs(self) -> None:
         self.concrete_aclgraph_entries.clear()
-        self.graph_pool = ACLGraphWrapper.get_graph_pool()
+        self.graph_pool = current_platform.get_global_graph_pool()
 
     def __call__(self, *args, **kwargs):
         if not is_forward_context_available():

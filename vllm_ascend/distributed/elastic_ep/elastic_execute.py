@@ -13,10 +13,10 @@ from vllm.config.utils import hash_config_cached
 from vllm.distributed import get_dp_group, get_ep_group, get_tp_group
 from vllm.distributed.elastic_ep.elastic_execute import ElasticEPScalingExecutor
 from vllm.distributed.elastic_ep.standby_state import (
-    get_standby_dp_group,
     get_standby_eplb_group,
 )
 from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
+from vllm.platforms import current_platform
 from vllm.utils import is_moe_layer
 from vllm.v1.attention.backend import AttentionImplBase
 from vllm.v1.engine import ReconfigureDistributedRequest
@@ -59,128 +59,96 @@ def setup_moe_comm_and_quant_method(module: nn.Module) -> None:
     setup_moe_comm_method(module.moe_config)
 
 
-def batch_transfer_weights(
-    model: nn.Module,
-    is_sender: bool,
-    peer_rank: int,
-    dp_group: StatelessGroupCoordinator,
-    expert_weights: Sequence[Iterable[torch.Tensor]],
-) -> None:
-    # Ascend HCCL P2P transfer: gathers params from state_dict and module
-    # __dict__/AttentionImplBase (some weights aren't registered), negotiates
-    # names over the TCP store, and sends non-contiguous params as flat copies.
-    device_comm = dp_group.device_communicator
-    tcp_store_group = dp_group.tcp_store_group
-    if device_comm is None:
-        raise ValueError("No device communicator found")
-
-    expert_weights_set = set()
-    for weight_group in expert_weights:
-        for weight in weight_group:
-            if isinstance(weight, torch.Tensor):
-                expert_weights_set.add(weight.data_ptr())
-            else:
-                expert_weights_set.update(w.data_ptr() for w in weight)
-
-    state_dict = model.state_dict()
-    all_params = []
-    all_params_ptrs = set()
-    all_params_name = []
-
-    for name, param in state_dict.items():
-        if name.endswith("expert_map"):
-            continue
-        ptr = param.data_ptr()
-        if ptr not in all_params_ptrs and ptr not in expert_weights_set:
-            if param.device.type == "npu":
-                all_params.append(param.data)
-                all_params_ptrs.add(ptr)
-                all_params_name.append(name)
-
-    def handle_sub_module(submodule, submodule_name):
-        for attr_name, attr_value in submodule.__dict__.items():
-            if isinstance(attr_value, torch.Tensor):
-                data_ptr = attr_value.data_ptr()
-                if data_ptr not in all_params_ptrs and data_ptr not in expert_weights_set:
-                    if attr_value.device.type == "npu":
-                        all_params.append(attr_value)
-                        all_params_ptrs.add(data_ptr)
-                        all_params_name.append(submodule_name + "." + attr_name)
-            if isinstance(attr_value, AttentionImplBase):
-                handle_sub_module(attr_value, submodule_name + "." + attr_name)
-
-    for module_name, module in model.named_modules():
-        handle_sub_module(module, module_name)
-
-    if is_sender:
-        tcp_store_group.send_obj(all_params_name, dst=peer_rank)
-        peer_rank_all_params_name = tcp_store_group.recv_obj(src=peer_rank)
-    else:
-        peer_rank_all_params_name = tcp_store_group.recv_obj(src=peer_rank)
-        tcp_store_group.send_obj(all_params_name, dst=peer_rank)
-
-    if len(all_params_name) == len(peer_rank_all_params_name):
-        assert all_params_name == peer_rank_all_params_name, (
-            "Elastic EP weight transfer: sender/receiver parameter lists differ"
-        )
-        common_names = all_params_name
-    else:
-        common_names = sorted(set(all_params_name) & set(peer_rank_all_params_name))
-        assert common_names, "Elastic EP weight transfer: sender/receiver parameter lists have no names in common"
-
-    name_to_param = dict(zip(all_params_name, all_params))
-    all_params = [name_to_param[name] for name in common_names]
-
-    assert len(all_params) > 0
-    p2p_ops = []
-    for param in all_params:
-        transfer_param = param.contiguous()
-        op = object.__new__(P2POp)
-        op.op = torch.distributed.isend if is_sender else torch.distributed.irecv
-        op.tensor = transfer_param
-        op.group_peer = peer_rank
-        p2p_ops.append(op)
-        if transfer_param is not param:
-            device_comm.batch_isend_irecv(p2p_ops)
-            p2p_ops.clear()
-            if not is_sender:
-                param.copy_(transfer_param)
-    if p2p_ops:
-        device_comm.batch_isend_irecv(p2p_ops)
-
-
 class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
-    def transfer_weights(self, old_dp_size: int, new_dp_size: int) -> None:
-        standby_dp_group = get_standby_dp_group()
-        assert standby_dp_group is not None
-        if standby_dp_group.rank_in_group < old_dp_size:
-            old_dp_size_tensor = torch.tensor([old_dp_size], dtype=torch.int64, device="cpu")
-        else:
-            old_dp_size_tensor = torch.empty(1, dtype=torch.int64, device="cpu")
-        old_dp_size_tensor = standby_dp_group.tcp_store_group.broadcast(old_dp_size_tensor, 0)
+    def _transfer_non_expert_weights(
+        self,
+        model: nn.Module,
+        is_sender: bool,
+        peer_rank: int,
+        dp_group: StatelessGroupCoordinator,
+        expert_weights: Sequence[Iterable[torch.Tensor]],
+    ) -> None:
+        # Ascend HCCL P2P transfer: gathers params from state_dict and module
+        # __dict__/AttentionImplBase (some weights aren't registered), negotiates
+        # names over the TCP store, and sends non-contiguous params as flat copies.
+        device_comm = dp_group.device_communicator
+        tcp_store_group = dp_group.tcp_store_group
+        if device_comm is None:
+            raise ValueError("No device communicator found")
 
-        num_new_workers = new_dp_size - old_dp_size
-        dp_rank = self.worker.vllm_config.parallel_config.data_parallel_rank
-        num_dst_per_sender = num_new_workers // old_dp_size
-        remainder = num_new_workers % old_dp_size
-        if dp_rank < remainder:
-            recv_begin = dp_rank * (num_dst_per_sender + 1)
-            recv_end = recv_begin + num_dst_per_sender + 1
-        else:
-            recv_begin = remainder * (num_dst_per_sender + 1) + (dp_rank - remainder) * num_dst_per_sender
-            recv_end = recv_begin + num_dst_per_sender
+        expert_weights_set = set()
+        for weight_group in expert_weights:
+            for weight in weight_group:
+                if isinstance(weight, torch.Tensor):
+                    expert_weights_set.add(weight.data_ptr())
+                else:
+                    expert_weights_set.update(w.data_ptr() for w in weight)
 
-        ranks_to_send = list(range(old_dp_size + recv_begin, old_dp_size + recv_end))
-        model = self.worker.model_runner.get_model()
-        for new_worker_rank in sorted(ranks_to_send):
-            batch_transfer_weights(
-                model=model,
-                is_sender=True,
-                peer_rank=new_worker_rank,
-                dp_group=standby_dp_group,
-                expert_weights=model.expert_weights,
+        state_dict = model.state_dict()
+        all_params = []
+        all_params_ptrs = set()
+        all_params_name = []
+
+        for name, param in state_dict.items():
+            if name.endswith("expert_map"):
+                continue
+            ptr = param.data_ptr()
+            if ptr not in all_params_ptrs and ptr not in expert_weights_set:
+                if param.device.type == "npu":
+                    all_params.append(param.data)
+                    all_params_ptrs.add(ptr)
+                    all_params_name.append(name)
+
+        def handle_sub_module(submodule, submodule_name):
+            for attr_name, attr_value in submodule.__dict__.items():
+                if isinstance(attr_value, torch.Tensor):
+                    data_ptr = attr_value.data_ptr()
+                    if data_ptr not in all_params_ptrs and data_ptr not in expert_weights_set:
+                        if attr_value.device.type == "npu":
+                            all_params.append(attr_value)
+                            all_params_ptrs.add(data_ptr)
+                            all_params_name.append(submodule_name + "." + attr_name)
+                if isinstance(attr_value, AttentionImplBase):
+                    handle_sub_module(attr_value, submodule_name + "." + attr_name)
+
+        for module_name, module in model.named_modules():
+            handle_sub_module(module, module_name)
+
+        if is_sender:
+            tcp_store_group.send_obj(all_params_name, dst=peer_rank)
+            peer_rank_all_params_name = tcp_store_group.recv_obj(src=peer_rank)
+        else:
+            peer_rank_all_params_name = tcp_store_group.recv_obj(src=peer_rank)
+            tcp_store_group.send_obj(all_params_name, dst=peer_rank)
+
+        if len(all_params_name) == len(peer_rank_all_params_name):
+            assert all_params_name == peer_rank_all_params_name, (
+                "Elastic EP weight transfer: sender/receiver parameter lists differ"
             )
-        torch.accelerator.synchronize()
+            common_names = all_params_name
+        else:
+            common_names = sorted(set(all_params_name) & set(peer_rank_all_params_name))
+            assert common_names, "Elastic EP weight transfer: sender/receiver parameter lists have no names in common"
+
+        name_to_param = dict(zip(all_params_name, all_params))
+        all_params = [name_to_param[name] for name in common_names]
+
+        assert len(all_params) > 0
+        p2p_ops = []
+        for param in all_params:
+            transfer_param = param.contiguous()
+            op = object.__new__(P2POp)
+            op.op = torch.distributed.isend if is_sender else torch.distributed.irecv
+            op.tensor = transfer_param
+            op.group_peer = peer_rank
+            p2p_ops.append(op)
+            if transfer_param is not param:
+                device_comm.batch_isend_irecv(p2p_ops)
+                p2p_ops.clear()
+                if not is_sender:
+                    param.copy_(transfer_param)
+        if p2p_ops:
+            device_comm.batch_isend_irecv(p2p_ops)
 
     def _prepare_standby_groups(
         self,
@@ -230,7 +198,7 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         torch.npu.empty_cache()
 
         ACLGraphWrapper.clear_all_graphs()
-        graph_pool = ACLGraphWrapper.get_graph_pool()
+        graph_pool = current_platform.get_global_graph_pool()
         # All model and draft managers must re-capture into the same fresh pool.
         for manager in graph_managers:
             if manager.pool is not None:
