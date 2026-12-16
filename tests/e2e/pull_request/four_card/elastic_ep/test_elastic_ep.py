@@ -78,7 +78,6 @@ def _base_args() -> list[str]:
         str(MAX_MODEL_LEN),
         "--max-num-seqs",
         str(MAX_NUM_SEQS),
-        "--enforce-eager",
     ]
 
 

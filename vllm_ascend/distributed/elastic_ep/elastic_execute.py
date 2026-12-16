@@ -12,7 +12,10 @@ from vllm.config import set_current_vllm_config
 from vllm.config.utils import hash_config_cached
 from vllm.distributed import get_dp_group, get_ep_group, get_tp_group
 from vllm.distributed.elastic_ep.elastic_execute import ElasticEPScalingExecutor
-from vllm.distributed.elastic_ep.standby_state import get_standby_eplb_group
+from vllm.distributed.elastic_ep.standby_state import (
+    get_standby_dp_group,
+    get_standby_eplb_group,
+)
 from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 from vllm.utils import is_moe_layer
 from vllm.v1.attention.backend import AttentionImplBase
@@ -21,12 +24,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 from vllm.v1.worker.gpu.eplb_utils import preserve_serving_state
 from vllm.v1.worker.workspace import lock_workspace, unlock_workspace
 
-from vllm_ascend.compilation.acl_graph import (
-    ACLGraphWrapper,
-    reset_graph_params,
-    set_draft_graph_params,
-    set_graph_params,
-)
+from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
 from vllm_ascend.distributed.elastic_ep.standby_state import (
     create_ascend_standby_groups,
     pop_ascend_standby_groups,
@@ -152,22 +150,37 @@ def batch_transfer_weights(
 
 
 class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
-    def _transfer_non_expert_weights(
-        self,
-        model: nn.Module,
-        is_sender: bool,
-        peer_rank: int,
-        dp_group: StatelessGroupCoordinator,
-        expert_weights: Sequence[Iterable[torch.Tensor]],
-    ) -> None:
-        # See module-level batch_transfer_weights.
-        batch_transfer_weights(
-            model=model,
-            is_sender=is_sender,
-            peer_rank=peer_rank,
-            dp_group=dp_group,
-            expert_weights=expert_weights,
-        )
+    def transfer_weights(self, old_dp_size: int, new_dp_size: int) -> None:
+        standby_dp_group = get_standby_dp_group()
+        assert standby_dp_group is not None
+        if standby_dp_group.rank_in_group < old_dp_size:
+            old_dp_size_tensor = torch.tensor([old_dp_size], dtype=torch.int64, device="cpu")
+        else:
+            old_dp_size_tensor = torch.empty(1, dtype=torch.int64, device="cpu")
+        old_dp_size_tensor = standby_dp_group.tcp_store_group.broadcast(old_dp_size_tensor, 0)
+
+        num_new_workers = new_dp_size - old_dp_size
+        dp_rank = self.worker.vllm_config.parallel_config.data_parallel_rank
+        num_dst_per_sender = num_new_workers // old_dp_size
+        remainder = num_new_workers % old_dp_size
+        if dp_rank < remainder:
+            recv_begin = dp_rank * (num_dst_per_sender + 1)
+            recv_end = recv_begin + num_dst_per_sender + 1
+        else:
+            recv_begin = remainder * (num_dst_per_sender + 1) + (dp_rank - remainder) * num_dst_per_sender
+            recv_end = recv_begin + num_dst_per_sender
+
+        ranks_to_send = list(range(old_dp_size + recv_begin, old_dp_size + recv_end))
+        model = self.worker.model_runner.get_model()
+        for new_worker_rank in sorted(ranks_to_send):
+            batch_transfer_weights(
+                model=model,
+                is_sender=True,
+                peer_rank=new_worker_rank,
+                dp_group=standby_dp_group,
+                expert_weights=model.expert_weights,
+            )
+        torch.accelerator.synchronize()
 
     def _prepare_standby_groups(
         self,
@@ -176,7 +189,8 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
     ) -> None:
         super()._prepare_standby_groups(reconfig_request, use_all2all)
         new_dp_size = reconfig_request.new_data_parallel_size
-        new_world_size_across_dp = self.worker.vllm_config.parallel_config.world_size * new_dp_size
+        parallel_config = self.worker.vllm_config.parallel_config
+        new_world_size_across_dp = parallel_config.world_size * new_dp_size
         # Register the standby EPLB group: its torch PGs are consumed through
         # torch.distributed module-level APIs. Paired with _destroy_retired_groups.
         standby_eplb_group = get_standby_eplb_group()
@@ -192,7 +206,7 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
 
     def _release_cuda_graphs(self) -> None:
         runner = self.worker.model_runner
-        if runner.ubatch_runner is not None:
+        if getattr(runner, "ubatch_runner", None) is not None:
             raise RuntimeError("DBO is not yet supported in elastic EP")
 
         speculator = runner.speculator
@@ -205,34 +219,22 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         for manager in graph_managers:
             manager.release_graphs()
 
-        ACLGraphWrapper.clear_all_graphs()
-        graph_pool = ACLGraphWrapper.get_graph_pool()
-
         torch.compiler.reset()
         with set_current_vllm_config(self.worker.vllm_config):
             reset_compile_wrapper(runner.get_model())
             if draft_model := getattr(speculator, "model", None):
                 reset_compile_wrapper(draft_model)
 
-        reset_graph_params()
+        gc.collect()
+        torch.npu.synchronize()
+        torch.npu.empty_cache()
 
+        ACLGraphWrapper.clear_all_graphs()
+        graph_pool = ACLGraphWrapper.get_graph_pool()
         # All model and draft managers must re-capture into the same fresh pool.
         for manager in graph_managers:
             if manager.pool is not None:
                 manager.pool = graph_pool
-
-        mgr = runner.cudagraph_manager
-        if mgr is not None:
-            if hasattr(mgr, "capture_sizes"):
-                capture_sizes = mgr.capture_sizes
-                if runner.use_aclgraph:
-                    set_graph_params(capture_sizes)
-                    if runner.speculative_config:
-                        set_draft_graph_params(capture_sizes)
-
-        gc.collect()
-        torch.npu.synchronize()
-        torch.npu.empty_cache()
 
     def _destroy_retired_groups(self, groups: tuple[GroupCoordinator | None, ...]) -> None:
         # Drop retired stateless groups from torch's _world before their PGs

@@ -85,17 +85,14 @@ class _DeferredConsumedEvent:
         self._consumed_event.record(self._stream)
 
 
-class _AscendEplbPlatformProxy:
+class _CudaAlikeEplbPlatformProxy:
     """Delegate platform operations while exposing EPLB validation capability."""
 
     def __init__(self, platform) -> None:
         self._platform = platform
 
     def is_cuda_alike(self) -> bool:
-        return self._platform.is_cuda_alike()
-
-    def supports_eplb(self) -> bool:
-        return _is_npu_platform(self._platform) or self._platform.supports_eplb()
+        return _is_npu_platform(self._platform) or self._platform.is_cuda_alike()
 
     def supports_eplb(self) -> bool:
         return _is_npu_platform(self._platform) or self._platform.supports_eplb()
@@ -267,8 +264,8 @@ def select_provisional_eplb_communicator(eplb_config) -> None:
 
 def _patch_parallel_config() -> None:
     platform = _parallel_config.current_platform
-    if not isinstance(platform, _AscendEplbPlatformProxy):
-        _parallel_config.current_platform = _AscendEplbPlatformProxy(platform)
+    if not isinstance(platform, _CudaAlikeEplbPlatformProxy):
+        _parallel_config.current_platform = _CudaAlikeEplbPlatformProxy(platform)
 
     original_post_init = _parallel_config.ParallelConfig.__post_init__
     if getattr(original_post_init, _PATCH_MARKER, False):

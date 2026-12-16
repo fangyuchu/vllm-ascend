@@ -314,12 +314,6 @@ class NPUWorker(GPUWorker):
         # Ascend's worker still owns the HCCL pipeline sends and their handles.
         self._pp_send_work: list[Handle] = []
 
-        from vllm_ascend.distributed.elastic_ep.elastic_execute import AscendElasticEPScalingExecutor
-
-        self.elastic_ep_executor: AscendElasticEPScalingExecutor | None = None
-        if self.parallel_config.enable_elastic_ep:
-            self.elastic_ep_executor = AscendElasticEPScalingExecutor(self)
-
         if self.cache_config.cache_dtype == "auto":
             self.cache_dtype = self.model_config.dtype
         else:
@@ -388,6 +382,13 @@ class NPUWorker(GPUWorker):
 
     def save_tensorized_model(self, tensorizer_config: "TensorizerConfig") -> None:
         raise NotImplementedError("GPUWorker.save_tensorized_model is not validated on Ascend.")
+
+    def _make_elastic_ep_executor(self):
+        if not self.parallel_config.enable_elastic_ep:
+            return None
+        from vllm_ascend.distributed.elastic_ep.elastic_execute import AscendElasticEPScalingExecutor
+
+        return AscendElasticEPScalingExecutor(self)
 
     def start_draft_weight_update(self) -> None:
         raise NotImplementedError("GPUWorker.start_draft_weight_update is not validated on Ascend.")
