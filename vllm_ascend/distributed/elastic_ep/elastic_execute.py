@@ -9,7 +9,6 @@ import torch.nn as nn
 from torch.distributed import P2POp
 from vllm.compilation.wrapper import reset_compile_wrapper
 from vllm.config import set_current_vllm_config
-from vllm.config.utils import hash_config_cached
 from vllm.distributed import get_dp_group, get_ep_group, get_tp_group
 from vllm.distributed.elastic_ep.elastic_execute import ElasticEPScalingExecutor
 from vllm.distributed.elastic_ep.standby_state import (
@@ -21,16 +20,13 @@ from vllm.utils import is_moe_layer
 from vllm.v1.attention.backend import AttentionImplBase
 from vllm.v1.engine import ReconfigureDistributedRequest
 from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
-from vllm.v1.worker.gpu.eplb_utils import preserve_serving_state
-from vllm.v1.worker.workspace import lock_workspace, unlock_workspace
 
 from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
 from vllm_ascend.distributed.elastic_ep.standby_state import (
     create_ascend_standby_groups,
     pop_ascend_standby_groups,
 )
-from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator
-from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
+from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState, AscendEplbState
 from vllm_ascend.distributed.parallel_state import (
     GroupCoordinator,
     _replace_ascend_active_groups,
@@ -235,42 +231,38 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
             if isinstance(layer_state, AscendEplbLayerState):
                 layer_state.set_local_expert_count(module.moe_config.num_local_experts)
         self._setup_moe_comm_and_quant_method()
+        eplb_state = self.worker.model_runner.eplb_state
+        if isinstance(eplb_state, AscendEplbState):
+            eplb_state.activate_hixl_session(self.worker.model_runner.model_config)
         if retired_mc2 is not None:
             # Hand off to the executor's async cleanup thread.
             return (*retired_groups, retired_mc2)
         return retired_groups
 
-    def _close_hixl_communicator(self) -> None:
-        """Deregister the active HIXL segments before EEP frees memory.
+    def _close_hixl_session(self) -> None:
+        """Deregister HIXL segments before EEP frees or replaces model weights.
 
         HIXL register_mem pins the NPU segments, so releasing them while
         registered fails; deregister right after their last use.
         """
         eplb_state = self.worker.model_runner.eplb_state
-        if eplb_state is None:
-            return
-        model_config = self.worker.model_runner.model_config
-        model_state = eplb_state.model_states.get(hash_config_cached(model_config))
-        if model_state is None:
-            return
-        retired = model_state.communicator
-        if isinstance(retired, AscendHixlEplbCommunicator):
-            retired._close()
+        if isinstance(eplb_state, AscendEplbState):
+            eplb_state.close_hixl_session()
 
     def broadcast_expert_mapping(self) -> None:
         super().broadcast_expert_mapping()
-        self._close_hixl_communicator()
+        self._close_hixl_session()
 
     def commit_scale_up(self, is_existing_worker: bool) -> None:
         if not is_existing_worker:
-            self._close_hixl_communicator()
+            self._close_hixl_session()
         super().commit_scale_up(is_existing_worker)
 
     def commit_scale_down(self, new_dp_size: int, removing: bool) -> None:
         self.perform_scale_down_eplb_reshuffle(new_dp_size)
         # EPLB transfers are complete; release the HIXL-pinned segments before
         # the topology switch frees or replaces their backing weights.
-        self._close_hixl_communicator()
+        self._close_hixl_session()
         if removing:
             self.switch_and_remove()
         else:
@@ -287,29 +279,9 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         # No-op: the dp/ep device_group carries no HCCL traffic on Ascend.
         return
 
-    def _can_reuse_fused_moe_kernel(self) -> bool:
-        # Reuse needs the CUDA-only nixl_ep backend; NPU always re-captures graphs.
-        return False
-
     def warmup_new_worker(self) -> None:
         # Ascend skips the upstream kernel warmup.
         pass
-
-    def warm_and_capture(self) -> None:
-        runner = self.worker.model_runner
-        self._release_cuda_graphs()
-        unlock_workspace()
-        with (
-            self._suppress_eplb(),
-            preserve_serving_state(runner),
-        ):
-            runner._dummy_run(
-                runner.max_num_tokens,
-                is_profile=True,
-                skip_eplb=True,
-            )
-            self.worker.compile_or_warm_up_model()
-        lock_workspace()
 
     def _setup_moe_comm_and_quant_method(self) -> None:
         moe_modules = [module for module in self.worker.get_model().modules() if is_moe_layer(module)]
