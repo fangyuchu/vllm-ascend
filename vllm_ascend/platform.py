@@ -274,6 +274,13 @@ class NPUPlatform(Platform):
             config.policy = "stair"
         if config.policy not in ("default", "stair"):
             raise ValueError(f"Unknown Ascend EPLB policy: {config.policy!r}")
+        if getattr(parallel_config, "enable_elastic_ep", False):
+            if config.communicator not in (None, "hixl"):
+                raise ValueError(
+                    f"Elastic EP on Ascend requires the hixl EPLB communicator, got {config.communicator!r}."
+                )
+            config.communicator = "hixl"
+            return
         if config.communicator is None:
             select_provisional_eplb_communicator(config)
         elif config.communicator not in ("hixl", "torch_gloo"):
