@@ -600,20 +600,67 @@ class AscendEplbState(_eplb_state.EplbState):
 
     def start_async_loop(self, *args, **kwargs) -> None:
         if not self._suspended:
-            # Elastic EP builds the HIXL session lazily on first transfer (owned
-            # via bind_session_owner); only the non-elastic path creates it here.
-            if not self.parallel_config.enable_elastic_ep:
+            if self._hixl_session is None:
                 communicators = {
                     key: model_state.communicator
                     for key, model_state in self.model_states.items()
                     if isinstance(model_state.communicator, AscendHixlEplbCommunicator)
                 }
-                if communicators and self._hixl_session is None:
-                    self._hixl_session = _HixlSession(next(iter(communicators.values()))._cpu_group)
-                    self._hixl_session.initialize(communicators)
-                if self._hixl_session is not None:
-                    self._hixl_session.check_usable()
+                if communicators:
+                    self._initialize_hixl_session(communicators)
+            if self._hixl_session is not None:
+                self._hixl_session.check_usable()
             super().start_async_loop(*args, **kwargs)
+
+    def _initialize_hixl_session(
+        self,
+        communicators: dict[str, AscendHixlEplbCommunicator],
+    ) -> None:
+        assert communicators
+        session = _HixlSession(next(iter(communicators.values()))._cpu_group)
+        # Keep the session on the state before initialization so failures retain
+        # ownership and remain fatal rather than silently dropping registrations.
+        self._hixl_session = session
+        session.initialize(communicators)
+
+    def close_hixl_session(self) -> None:
+        """Close the active HIXL session while its process group is still alive."""
+        session = self._hixl_session
+        if session is None:
+            for model_state in self.model_states.values():
+                communicator = model_state.communicator
+                communicator_session = getattr(communicator, "_session", None)
+                if isinstance(communicator, AscendHixlEplbCommunicator) and communicator_session is not None:
+                    session = communicator_session
+                    break
+        if session is None:
+            return
+        session.close()
+        if self._hixl_session is session:
+            self._hixl_session = None
+        for model_state in self.model_states.values():
+            communicator = model_state.communicator
+            if (
+                isinstance(communicator, AscendHixlEplbCommunicator)
+                and getattr(communicator, "_session", None) is session
+            ):
+                communicator._session = None
+
+    def activate_hixl_session(self, model_config: Any) -> None:
+        """Create the HIXL session once the model's switched weights are final."""
+        if not self.parallel_config.enable_elastic_ep:
+            return
+        model_key = hash_config_cached(model_config)
+        model_state = self.model_states[model_key]
+        communicator = model_state.communicator
+        if not isinstance(communicator, AscendHixlEplbCommunicator):
+            return
+        self.close_hixl_session()
+        communicator.set_expert_tensors(
+            model_state.model.expert_weights,
+            model_state.expert_buffer,
+        )
+        self._initialize_hixl_session({model_key: communicator})
 
     def _initialize_load_stats_state(self, model_state: Any) -> None:
         model_state._last_committed_mean_ratios = np.full(
@@ -886,27 +933,11 @@ class AscendEplbState(_eplb_state.EplbState):
         all_reduce(flag, group=device_group)
         return bool(flag.item())
 
-    def create_communicator(self, model_config: Any, group_coordinator: Any) -> Any:
-        communicator = super().create_communicator(model_config, group_coordinator)
-        if isinstance(communicator, AscendHixlEplbCommunicator):
-            # HIXL resolves expert weights lazily at first transfer (elastic EP
-            # rebuilds them on switch), and the state stays the session owner.
-            model_state = self.model_states[hash_config_cached(model_config)]
-            communicator.bind_weights_provider(model_state)
-            communicator.bind_session_owner(self)
-        return communicator
-
     def update_communicator(self, model_config: Any, communicator: Any) -> None:
         model_state = self.model_states[hash_config_cached(model_config)]
         retired = model_state.communicator
         if isinstance(retired, AscendHixlEplbCommunicator) and retired is not communicator:
-            # Free the retired session's registrations first: HIXL rejects
-            # overlapping register_mem. Drop the stale reference so the
-            # switched-in communicator rebuilds the session.
-            session = retired._session
-            retired._close()
-            if session is None or self._hixl_session is session:
-                self._hixl_session = None
+            self.close_hixl_session()
         super().update_communicator(model_config, communicator)
 
     def rearrange(
