@@ -224,16 +224,12 @@ def resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config) -> Any
     it group-wide because HIXL engines only interoperate over one CANN line
     protocol and the transfer path must agree on every rank. An explicit
     ``communicator`` setting (no marker) skips the consensus entirely.
-    Elastic EP is pinned to hixl by ``NPUPlatform.check_and_update_eplb_config``
-    before this resolver runs. It skips the consensus here because its
-    ``all_reduce`` hangs scale-up; torch_gloo is unsupported for elastic EP.
-    Otherwise this falls back to torch_gloo — clamping the STAIR transfer
-    limits the user left unset — when any rank lacks a usable HIXL binding or
-    when the binding classes differ between ranks.
+    Falls back to torch_gloo â€” clamping the STAIR transfer limits the user
+    left unset â€” when any rank lacks a usable HIXL binding or when the
+    binding classes differ between ranks.
     """
     eplb_config = parallel_config.eplb_config
     auto_selected = bool(getattr(eplb_config, _AUTO_SELECTED_ATTRIBUTE, False))
-
     if eplb_config.communicator is not None and not auto_selected:
         return ascend_eplb_config.stair_config
     _clear_auto_selected(eplb_config)
