@@ -39,7 +39,6 @@ from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.config.profiler import validate_profile_prefix
 from vllm.distributed import (
     ensure_model_parallel_initialized,
-    get_eplb_group,
     get_pcp_group,
     init_distributed_environment,
 )
@@ -57,7 +56,6 @@ from vllm.distributed.kv_transfer import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
 from vllm.distributed.parallel_state import Handle, get_pp_group, get_tp_group, get_world_group
-from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -125,9 +123,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
-from vllm_ascend.distributed.stateless_coordinator import (
-    register_stateless_coordinator_pgs,
-)
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -1718,13 +1713,6 @@ class NPUWorker(GPUWorker):
             )
         init_ascend_model_parallel(self.parallel_config, self.vllm_config.engram_config)
         ensure_ec_transfer_initialized(self.vllm_config)
-        if self.parallel_config.enable_elastic_ep:
-            # Register the stateless EPLB group for the module-level torch APIs
-            # used by the HIXL session / dynamic-EPLB P2P transfer. Retired
-            # groups are unregistered in _destroy_retired_groups.
-            eplb_group = get_eplb_group()
-            if isinstance(eplb_group, StatelessGroupCoordinator):
-                register_stateless_coordinator_pgs(eplb_group)
 
     def _refresh_recurrent_gate_biases(self) -> None:
         # TODO: Once recurrentGDN supports BF16 self.dt_bias and GDN uses it directly,

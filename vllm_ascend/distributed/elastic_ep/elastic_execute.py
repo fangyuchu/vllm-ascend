@@ -11,9 +11,6 @@ from vllm.compilation.wrapper import reset_compile_wrapper
 from vllm.config import set_current_vllm_config
 from vllm.distributed import get_dp_group, get_ep_group, get_tp_group
 from vllm.distributed.elastic_ep.elastic_execute import ElasticEPScalingExecutor
-from vllm.distributed.elastic_ep.standby_state import (
-    get_standby_eplb_group,
-)
 from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 from vllm.platforms import current_platform
 from vllm.utils import is_moe_layer
@@ -31,10 +28,6 @@ from vllm_ascend.distributed.parallel_state import (
     GroupCoordinator,
     _replace_ascend_active_groups,
     get_mc2_group,
-)
-from vllm_ascend.distributed.stateless_coordinator import (
-    register_stateless_coordinator_pgs,
-    unregister_stateless_coordinator_pgs,
 )
 from vllm_ascend.ops.fused_moe.moe_comm_method import setup_moe_comm_method
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicFusedMoEMethod
@@ -155,11 +148,6 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         new_dp_size = reconfig_request.new_data_parallel_size
         parallel_config = self.worker.vllm_config.parallel_config
         new_world_size_across_dp = parallel_config.world_size * new_dp_size
-        # Register the standby EPLB group: its torch PGs are consumed through
-        # torch.distributed module-level APIs. Paired with _destroy_retired_groups.
-        standby_eplb_group = get_standby_eplb_group()
-        if standby_eplb_group is not None:
-            register_stateless_coordinator_pgs(standby_eplb_group)
         # Create the MC2 standby group after the upstream groups (boot order).
         create_ascend_standby_groups(
             new_dp_size=new_dp_size,
@@ -199,16 +187,6 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         for manager in graph_managers:
             if manager.pool is not None:
                 manager.pool = graph_pool
-
-    def _destroy_retired_groups(self, groups: tuple[GroupCoordinator | None, ...]) -> None:
-        # Drop retired stateless groups from torch's _world before their PGs
-        # are destroyed; unregistration must never skip the actual destroy.
-        try:
-            for group in groups:
-                if isinstance(group, StatelessGroupCoordinator):
-                    unregister_stateless_coordinator_pgs(group)
-        finally:
-            super()._destroy_retired_groups(groups)
 
     def switch_and_remove(self) -> None:
         super().switch_and_remove()
