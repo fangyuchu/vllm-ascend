@@ -260,17 +260,31 @@ def refresh_model_routing_tables(
                 model_state._load_mapping_generation += 1
 
 
-def _raise_if_async_worker_stopped(state: Any) -> None:
+def _get_async_worker_error(state: Any) -> Exception | None:
+    error = getattr(state, "async_worker_fatal_error", None)
+    if error is None:
+        error = getattr(state, "async_worker_error", None)
+    if error is not None:
+        return error
+    recoverable = getattr(state, "async_worker_recoverable_error", None)
+    if recoverable is not None:
+        error, epoch = recoverable
+        if epoch == getattr(state, "ft_reset_epoch", epoch):
+            return error
     worker = getattr(state, "async_worker", None)
     if worker is not None and not worker.is_alive():
-        error = RuntimeError("EPLB background worker terminated unexpectedly")
-        session = getattr(state, "_hixl_session", None)
-        if session is not None:
-            # Device/stream setup can fail before the migration loop is entered.
-            session._error = session._error or error
-            session._usable = False
-            state.raise_if_close_failed()
-        raise error
+        return RuntimeError("EPLB background worker terminated unexpectedly")
+    return None
+
+
+def _raise_if_async_worker_stopped(state: Any) -> None:
+    error = _get_async_worker_error(state)
+    if error is None:
+        return
+    session = getattr(state, "_hixl_session", None)
+    if session is not None and session._error is not None:
+        state.raise_if_close_failed()
+    raise error
 
 
 class AscendEplbState(_eplb_state.EplbState):
@@ -549,6 +563,16 @@ class AscendEplbState(_eplb_state.EplbState):
             if self.rearrange_event._recorded.wait(_EPLB_EVENT_POLL_SECONDS):
                 if self._stop_async.is_set():
                     break
+                self._worker_rearrange_epoch = getattr(
+                    self,
+                    "rearrange_epoch",
+                    getattr(self, "ft_reset_epoch", 0),
+                )
+                self._worker_rearrange_group = getattr(
+                    self,
+                    "rearrange_cpu_group",
+                    None,
+                )
                 self.rearrange_event.wait(stream=stream)
                 return not self._stop_async.is_set()
         return False
@@ -556,6 +580,17 @@ class AscendEplbState(_eplb_state.EplbState):
     def stop_async_loop(self) -> None:
         worker = self.async_worker
         if worker is None:
+            return
+        # vLLM signals and joins the worker before invoking this hook during
+        # fault-tolerant scale-down. Treat that expected exit as a clean stop.
+        if (
+            self._stop_async.is_set()
+            and not worker.is_alive()
+            and getattr(self, "async_worker_fatal_error", None) is None
+            and getattr(self, "async_worker_error", None) is None
+        ):
+            self.raise_if_close_failed()
+            super().stop_async_loop()
             return
         _raise_if_async_worker_stopped(self)
         # Acknowledge pending results before stopping a worker waiting for consumption.
@@ -704,8 +739,6 @@ class AscendEplbState(_eplb_state.EplbState):
     ) -> None:
         """Advance the custom time axis alongside the upstream load window."""
         self.raise_if_close_failed()
-        if self._hixl_session is not None:
-            _raise_if_async_worker_stopped(self)
         is_sampling = getattr(self, "_is_load_sampling_step", False) and not is_profile
         should_collect = getattr(self, "_should_collect_local_load", False)
         allgather_record = getattr(self, "allgather_record_tensor", None)
@@ -854,6 +887,8 @@ class AscendEplbState(_eplb_state.EplbState):
             )
         for model_state in self.model_states.values():
             model_state.rebalanced = True
+        self.rearrange_epoch = getattr(self, "ft_reset_epoch", 0)
+        self.rearrange_cpu_group = get_eplb_group().cpu_group
         self.rearrange_event.record()
 
     def _has_global_fresh_recorded_load(self) -> bool:
@@ -954,34 +989,45 @@ class AscendEplbState(_eplb_state.EplbState):
     def _all_ranks_result_ready(self, model_state: Any) -> bool:
         """Pipeline readiness reduction behind one foreground iteration."""
         self.raise_if_close_failed()
-        _raise_if_async_worker_stopped(self)
+        error = _get_async_worker_error(self)
         model_state._eplb_migration_span_steps = getattr(model_state, "_eplb_migration_span_steps", 0) + 1
         group = get_ep_group().cpu_group
         if group.size() <= 1:
+            if error is not None:
+                raise RuntimeError("Async EPLB worker failed on at least one rank; see the worker logs.") from error
             ready = model_state.pending_result is not None
         else:
-            ready = self._poll_pipelined_readiness(model_state, group)
+            ready = self._poll_pipelined_readiness(model_state, group, error)
         if not ready:
             model_state._eplb_migration_deferred_steps = getattr(model_state, "_eplb_migration_deferred_steps", 0) + 1
         return ready
 
     @staticmethod
-    def _poll_pipelined_readiness(model_state: Any, group: Any) -> bool:
+    def _poll_pipelined_readiness(
+        model_state: Any,
+        group: Any,
+        error: Exception | None,
+    ) -> bool:
         previous_work = getattr(model_state, "_eplb_ready_work", None)
         if previous_work is not None:
             wait_started_at = time.perf_counter()
             previous_work.wait()
-            ready = int(model_state._eplb_ready_flag.item()) == group.size()
+            ready_count, failed_count = model_state._eplb_ready_flag.tolist()
             model_state._eplb_foreground_wait_ms = (
                 getattr(model_state, "_eplb_foreground_wait_ms", 0.0) + (time.perf_counter() - wait_started_at) * 1000
             )
             del model_state._eplb_ready_work
             del model_state._eplb_ready_flag
-            if ready:
+            if failed_count:
+                raise RuntimeError("Async EPLB worker failed on at least one rank; see the worker logs.") from error
+            if ready_count == group.size():
                 return True
 
         flag = torch.tensor(
-            (int(model_state.pending_result is not None),),
+            (
+                int(model_state.pending_result is not None),
+                int(error is not None),
+            ),
             dtype=torch.int32,
             device="cpu",
         )
