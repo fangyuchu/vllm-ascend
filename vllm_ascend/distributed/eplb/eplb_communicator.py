@@ -803,7 +803,13 @@ class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
 
     def set_stream(self, stream: torch.Stream | None) -> None:
         # HIXL owns its streams; restore the engine's initialization context.
-        self._require_session()._set_hixl_context()
+        session = self._require_session()
+        try:
+            session._set_hixl_context()
+        except Exception as error:
+            session._error = error
+            session._usable = False
+            raise
         self._stream = stream
 
     def set_consumed_event(self, event: torch.Event | None) -> None:
