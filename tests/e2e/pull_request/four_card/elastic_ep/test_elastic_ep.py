@@ -19,7 +19,7 @@
 Every DP rank is an independent ``vllm serve`` process. Scale-down retires the
 last rank process; scale-up relaunches it with
 ``VLLM_ELASTIC_EP_SCALE_UP_LAUNCH=1``. Each stage verifies the parallel config
-on every rank and runs factual-prompt accuracy checks once.
+and runs factual-prompt accuracy checks on every rank.
 """
 
 import os
@@ -209,11 +209,21 @@ def _check_stage(servers: dict[int, RemoteOpenAIServer], dp_size: int, redundant
         assert parallel["data_parallel_size"] == dp_size
         assert parallel["eplb_config"]["num_redundant_experts"] == redundant
 
-    client = servers[0].get_client()
-    for prompt, answer in _ANSWERS:
-        text = client.completions.create(model=MODEL, prompt=prompt, max_tokens=16, temperature=0.0).choices[0].text
-        print(f"[{stage}][accuracy] {prompt!r}: {text!r}")
-        assert answer.lower() in text.lower(), f"[{stage}] expected {answer!r}, got {text!r}"
+    for rank, server in sorted(servers.items()):
+        client = server.get_client()
+        for prompt, answer in _ANSWERS:
+            text = (
+                client.completions.create(
+                    model=MODEL,
+                    prompt=prompt,
+                    max_tokens=16,
+                    temperature=0.0,
+                )
+                .choices[0]
+                .text
+            )
+            print(f"[{stage}][rank {rank}][accuracy] {prompt!r}: {text!r}")
+            assert answer.lower() in text.lower(), f"[{stage}][rank {rank}] expected {answer!r}, got {text!r}"
 
 
 def _has_npus() -> bool:
