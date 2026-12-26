@@ -204,11 +204,12 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             self.moe_config.ep_group = get_ep_group()
             self.moe_config.mc2_group = get_mc2_group()
 
-        scheme = getattr(getattr(routed_experts, "quant_method", None), "quant_method", None)
-        setup_moe_comm_method(
-            self.moe_config, self.quant_type, packed_weights=getattr(scheme, "deepgemm_packed_weights", None)
-        )
-        if self.moe_config.deepgemm_mega_moe and (
+        if not envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
+            scheme = getattr(getattr(routed_experts, "quant_method", None), "quant_method", None)
+            setup_moe_comm_method(
+                self.moe_config, self.quant_type, packed_weights=getattr(scheme, "deepgemm_packed_weights", None)
+            )
+        if getattr(self.moe_config, "deepgemm_mega_moe", False) and (
             shared_expert_gate is not None or routed_input_transform is not None or routed_output_transform is not None
         ):
             raise ValueError("DeepGEMM shared and routed experts must use the same input without a gate")
@@ -221,7 +222,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 self.quant_type,
                 self._quant_method,
             )
-            if self.moe_config.deepgemm_mega_moe:
+            if getattr(self.moe_config, "deepgemm_mega_moe", False):
                 routed_experts._deepgemm_mega_moe_shared_experts = weakref.ref(self.ascend_shared_experts)
             # Weight loading runs after construction, so the shared expert
             # hands out a live payload that it fills in once both shared
@@ -235,20 +236,21 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             ):
                 self._forward_entry = torch.ops.vllm.ascend_moe_forward_shared_sp
 
-        # Communication objects are shared across MoE layers. Keep the bound
-        # activation with its owning layer when a later layer replaces them.
-        self.routed_experts.mega_moe_activation_kwargs = getattr(
-            get_moe_comm_method(MoECommType.FUSED_MC2, self.moe_config), "mega_moe_activation_kwargs", None
-        )
-        alltoall_comm = get_moe_comm_method(MoECommType.ALLTOALL, self.moe_config)
-        if alltoall_comm is not None:
-            expert_ids_per_ep_rank = getattr(alltoall_comm.token_dispatcher, "expert_ids_per_ep_rank", None)
-            if expert_ids_per_ep_rank is not None:
-                self.routed_experts.register_buffer(
-                    "expert_ids_per_ep_rank",
-                    expert_ids_per_ep_rank,
-                    persistent=False,
-                )
+        if not envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
+            # Communication objects are shared across MoE layers. Keep the bound
+            # activation with its owning layer when a later layer replaces them.
+            self.routed_experts.mega_moe_activation_kwargs = getattr(
+                get_moe_comm_method(MoECommType.FUSED_MC2, self.moe_config), "mega_moe_activation_kwargs", None
+            )
+            alltoall_comm = get_moe_comm_method(MoECommType.ALLTOALL, self.moe_config)
+            if alltoall_comm is not None:
+                expert_ids_per_ep_rank = getattr(alltoall_comm.token_dispatcher, "expert_ids_per_ep_rank", None)
+                if expert_ids_per_ep_rank is not None:
+                    self.routed_experts.register_buffer(
+                        "expert_ids_per_ep_rank",
+                        expert_ids_per_ep_rank,
+                        persistent=False,
+                    )
 
     def restore_routed_experts_rows(self, topk_ids: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
         return collect_local_routing_rows(

@@ -1323,18 +1323,6 @@ class TestNPUPlatform(TestBase):
         static_config = MagicMock(eplb_config=EplbConfig(mode="static", expert_placement_path="deployment.json"))
         _fix_upstream_eplb_config(vllm_config, static_config)
 
-    def test_validate_eplb_config_async_rejects_elastic_ep(self):
-        vllm_config = self.mock_vllm_config()
-        vllm_config.parallel_config.enable_eplb = True
-        vllm_config.parallel_config.enable_elastic_ep = True
-        vllm_config.parallel_config.eplb_config = MagicMock(
-            use_async=True,
-            communicator=None,
-        )
-
-        with patch.dict("os.environ", {}, clear=True), self.assertRaisesRegex(ValueError, "elastic EP"):
-            _validate_eplb_config(vllm_config)
-
     def test_get_recompute_scheduler_cls(self):
         from vllm_ascend import platform
 

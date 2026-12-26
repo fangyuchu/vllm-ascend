@@ -4,6 +4,7 @@
 """Ascend-owned extensions for the upstream EPLB state."""
 
 import inspect
+import socket
 import sys
 import threading
 import time
@@ -57,6 +58,11 @@ EXPERT_MAPPING_EP_SIZE: ContextVar[int] = ContextVar("vllm_ascend_expert_mapping
 _ALLGATHER_SOURCE_MASK_SLOTS = "eplb_allgather_source_mask_slots"
 
 
+def _clone_as_regular_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    with torch.inference_mode(False):
+        return tensor.clone()
+
+
 def _upstream_from_mapping_accepts_valid_expert_count() -> bool:
     """Return whether the selected vLLM uses the release mapping contract."""
     return "num_valid_physical_experts" in inspect.signature(_eplb_state.EplbState.from_mapping).parameters
@@ -102,7 +108,11 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
         num_physical_experts = expert_load_view.shape[-1]
         if num_physical_experts % ep_group.world_size:
             raise ValueError("The number of physical experts must be divisible by EP size")
-        self.local_expert_count = num_physical_experts // ep_group.world_size
+        self.set_local_expert_count(num_physical_experts // ep_group.world_size)
+
+    def set_local_expert_count(self, local_expert_count: int) -> None:
+        ep_group = get_ep_group()
+        self.local_expert_count = local_expert_count
         self.local_expert_start = ep_group.rank_in_group * self.local_expert_count
 
     def set_layer_state(
@@ -118,7 +128,6 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
             logical_to_physical_map,
             logical_replica_count,
         )
-        self._set_local_expert_range(expert_load_view)
         self.refresh_expert_replica_routing_table()
 
     def record_load(
@@ -244,10 +253,11 @@ def refresh_model_routing_tables(
         # Async layer refreshes follow changed-layer commits. Comparing the
         # device maps here would synchronize the foreground inference stream.
         if layer_idx is not None or not torch.equal(current_map, model_state._allgather_physical_map):
-            if model_state._allgather_physical_map.shape == current_map.shape:
+            snapshot = model_state._allgather_physical_map
+            if snapshot.shape == current_map.shape and not snapshot.is_inference() and not current_map.is_inference():
                 model_state._allgather_physical_map.copy_(current_map)
             else:
-                model_state._allgather_physical_map = current_map.clone()
+                model_state._allgather_physical_map = _clone_as_regular_tensor(current_map)
             model_state.expert_load_pass.zero_()
             model_state.expert_load_window.zero_()
             if hasattr(model_state, "_load_mapping_generation"):
@@ -380,7 +390,7 @@ class AscendEplbState(_eplb_state.EplbState):
         # which already carries the new mapping by the time the tables refresh.
         key = hash_config_cached(model_config)
         model_state = self.model_states[key]
-        model_state._allgather_physical_map = model_state.physical_to_logical_map.clone()
+        model_state._allgather_physical_map = _clone_as_regular_tensor(model_state.physical_to_logical_map)
         if self._tracks_load_sample_axis:
             self._initialize_load_stats_state(model_state)
         role = "draft" if model_name is not None else "target"
@@ -527,15 +537,17 @@ class AscendEplbState(_eplb_state.EplbState):
 
     def _propagate_shared_tensors(self, model, num_unpadded_tokens_tensors) -> None:
         super()._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
-        if get_current_hardware_profile().moe_comm_policy is not MoECommPolicy.CAPACITY_AND_WORLD_SIZE:
-            return
-        if self.should_record_tensor is None:
-            return
-        if self.allgather_record_tensor is None:
+        update_allgather = (
+            get_current_hardware_profile().moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE
+            and self.should_record_tensor is not None
+        )
+        if update_allgather and self.allgather_record_tensor is None:
             self.allgather_record_tensor = torch.full((), -1, dtype=torch.int32, device=self.device)
         for layer in model.moe_layers:
             if isinstance(layer.eplb_state, AscendEplbLayerState):
-                layer.eplb_state.allgather_record_tensor = self.allgather_record_tensor
+                layer.eplb_state.set_local_expert_count(model.num_local_physical_experts)
+                if update_allgather:
+                    layer.eplb_state.allgather_record_tensor = self.allgather_record_tensor
 
     def wait_for_rearrangement(self, stream) -> bool:
         """Allow an idle worker to stop without recording a fake device event."""
@@ -588,17 +600,60 @@ class AscendEplbState(_eplb_state.EplbState):
 
     def start_async_loop(self, *args, **kwargs) -> None:
         if not self._suspended:
-            communicators = {
-                key: model_state.communicator
-                for key, model_state in self.model_states.items()
-                if isinstance(model_state.communicator, AscendHixlEplbCommunicator)
-            }
-            if communicators and self._hixl_session is None:
-                self._hixl_session = _HixlSession(next(iter(communicators.values()))._cpu_group)
-                self._hixl_session.initialize(communicators)
+            if self._hixl_session is None:
+                communicators = {
+                    key: model_state.communicator
+                    for key, model_state in self.model_states.items()
+                    if isinstance(model_state.communicator, AscendHixlEplbCommunicator)
+                }
+                if communicators:
+                    self._initialize_hixl_session(communicators)
             if self._hixl_session is not None:
                 self._hixl_session.check_usable()
             super().start_async_loop(*args, **kwargs)
+
+    def _initialize_hixl_session(
+        self,
+        communicators: dict[str, AscendHixlEplbCommunicator],
+    ) -> None:
+        assert communicators
+        session = _HixlSession(next(iter(communicators.values()))._cpu_group)
+        # Keep the session on the state before initialization so failures retain
+        # ownership and remain fatal rather than silently dropping registrations.
+        self._hixl_session = session
+        session.initialize(communicators)
+
+    def close_hixl_session(self) -> None:
+        """Close the active HIXL session while its process group is still alive."""
+        session = self._hixl_session
+        if session is None:
+            return
+        session.close()
+        if self._hixl_session is session:
+            self._hixl_session = None
+        for model_state in self.model_states.values():
+            communicator = model_state.communicator
+            if (
+                isinstance(communicator, AscendHixlEplbCommunicator)
+                and getattr(communicator, "_session", None) is session
+            ):
+                communicator._session = None
+
+    def activate_hixl_session(self, model_config: Any) -> None:
+        """Create the HIXL session once the model's switched weights are final."""
+        if not self.parallel_config.enable_elastic_ep:
+            return
+        model_key = hash_config_cached(model_config)
+        model_state = self.model_states[model_key]
+        communicator = model_state.communicator
+        if not isinstance(communicator, AscendHixlEplbCommunicator):
+            return
+        self.close_hixl_session()
+        communicator.set_expert_tensors(
+            model_state.model.expert_weights,
+            model_state.expert_buffer,
+        )
+        self._initialize_hixl_session({model_key: communicator})
 
     def _initialize_load_stats_state(self, model_state: Any) -> None:
         model_state._last_committed_mean_ratios = np.full(
@@ -627,24 +682,19 @@ class AscendEplbState(_eplb_state.EplbState):
     def get_rank_node_ids(self) -> np.ndarray:
         """Return cached node ordinals in stage-local EPLB rank order."""
         rank_node_ids = getattr(self, "_rank_node_ids", None)
-        if rank_node_ids is not None:
-            return rank_node_ids
-
         cpu_group = get_eplb_group().cpu_group
+        if rank_node_ids is not None and len(rank_node_ids) == cpu_group.size():
+            # Elastic EP changes the member count, so a stale cache fails this
+            # size check and is re-discovered.
+            return rank_node_ids
         num_ranks = cpu_group.size()
-        rank_node_ids = np.full(num_ranks, -1, dtype=np.int64)
-        next_node_id = 0
-        for source_rank in range(num_ranks):
-            if rank_node_ids[source_rank] >= 0:
-                continue
-            same_node = np.asarray(
-                in_the_same_node_as(cpu_group, source_rank),
-                dtype=bool,
-            )
-            if same_node.shape != (num_ranks,) or not same_node[source_rank]:
-                raise RuntimeError("EPLB node discovery returned an invalid rank mask")
-            rank_node_ids[same_node] = next_node_id
-            next_node_id += 1
+        # Gather hostnames as strings: the upstream shared-memory probe returns
+        # an all-zero mask across containers / stateless groups, and a hashed
+        # key would risk collisions. Ranks on the same host share a node ordinal.
+        hostnames: list[str] = ["" for _ in range(num_ranks)]
+        torch.distributed.all_gather_object(hostnames, socket.gethostname(), group=cpu_group)
+        ordinals = {hostname: ordinal for ordinal, hostname in enumerate(sorted(set(hostnames)))}
+        rank_node_ids = np.array([ordinals[hostname] for hostname in hostnames], dtype=np.int64)
         self._rank_node_ids = rank_node_ids
         return rank_node_ids
 
@@ -770,8 +820,8 @@ class AscendEplbState(_eplb_state.EplbState):
         if not hasattr(self, "_local_load_collection_mask"):
             return None
         self._discard_samples_from_old_mapping()
-        if self._num_recorded_load_steps == 0:
-            return torch.empty(0, dtype=torch.long)
+        # Every rank must participate in the rank-count all-reduce. A scale-up
+        # worker can legitimately have zero local samples while older peers do not.
         group = get_eplb_group()
         step_indices = self._ordered_load_step_indices()
         rank_counts = self._local_load_collection_mask[step_indices].clone()
@@ -876,10 +926,18 @@ class AscendEplbState(_eplb_state.EplbState):
         all_reduce(flag, group=device_group)
         return bool(flag.item())
 
+    def update_communicator(self, model_config: Any, communicator: Any) -> None:
+        model_state = self.model_states[hash_config_cached(model_config)]
+        retired = model_state.communicator
+        if isinstance(retired, AscendHixlEplbCommunicator) and retired is not communicator:
+            self.close_hixl_session()
+        super().update_communicator(model_config, communicator)
+
     def rearrange(
         self,
         is_profile: bool = False,
         rank_mapping: dict[int, int] | None = None,
+        use_last_expert_load: bool = False,
     ) -> torch.Tensor | None:
         if self._suspended or getattr(self, "static_mode", False):
             return None
@@ -909,6 +967,7 @@ class AscendEplbState(_eplb_state.EplbState):
             result = super().rearrange(
                 is_profile=is_profile,
                 rank_mapping=rank_mapping,
+                use_last_expert_load=use_last_expert_load,
             )
         if not is_profile and not self.is_async:
             for model_state in self.model_states.values():
@@ -1024,5 +1083,5 @@ class AscendEplbState(_eplb_state.EplbState):
             refresh_model_routing_tables(model_state)
             # Elastic EP builds the state here instead of through add_model, so
             # seed the placement snapshot on the same terms.
-            model_state._allgather_physical_map = model_state.physical_to_logical_map.clone()
+            model_state._allgather_physical_map = _clone_as_regular_tensor(model_state.physical_to_logical_map)
         return state

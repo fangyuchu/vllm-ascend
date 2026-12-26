@@ -336,3 +336,5 @@ class AscendEPLBController(EPLBController):
     ) -> None:
         # Elastic EP reuses the live state and communicator on verified main.
         super().setup_from_mapping(model_config, expanded_physical_to_logical)
+        if isinstance(self.state, AscendEplbState):
+            self.state.activate_hixl_session(model_config)
