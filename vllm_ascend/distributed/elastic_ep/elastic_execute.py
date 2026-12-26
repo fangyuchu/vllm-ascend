@@ -1,13 +1,11 @@
 # Adapted from vLLM's elastic_execute.py with Ascend-specific changes:
 # NPU/ACL graphs, quantized weight transfer, MC2 comm groups, PyHccl EPLB.
 
-import gc
 from collections.abc import Iterable, Sequence
 
 import torch
 import torch.nn as nn
 from torch.distributed import P2POp
-from vllm.compilation.wrapper import reset_compile_wrapper
 from vllm.config import set_current_vllm_config
 from vllm.distributed import get_dp_group, get_ep_group, get_tp_group
 from vllm.distributed.elastic_ep.elastic_execute import ElasticEPScalingExecutor
@@ -15,11 +13,9 @@ from vllm.distributed.elastic_ep.standby_state import get_standby_ep_group
 from vllm.distributed.parallel_state import _init_stateless_group
 from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 from vllm.distributed.utils import get_cached_tcp_store_client
-from vllm.platforms import current_platform
 from vllm.utils import is_moe_layer
 from vllm.v1.attention.backend import AttentionImplBase
 from vllm.v1.engine import ReconfigureDistributedRequest
-from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 
 from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState, AscendEplbState
@@ -163,36 +159,11 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         )
 
     def _release_cuda_graphs(self) -> None:
-        runner = self.worker.model_runner
-        if getattr(runner, "ubatch_runner", None) is not None:
+        if getattr(self.worker.model_runner, "ubatch_runner", None) is not None:
             raise RuntimeError("DBO is not yet supported in elastic EP")
 
-        speculator = runner.speculator
-        graph_managers: list[CudaGraphManager] = []
-        if runner.cudagraph_manager is not None:
-            graph_managers.append(runner.cudagraph_manager)
-        for attr in vars(speculator).values() if speculator else ():
-            if isinstance(attr, CudaGraphManager):
-                graph_managers.append(attr)
-        for manager in graph_managers:
-            manager.release_graphs()
-
-        torch.compiler.reset()
-        with set_current_vllm_config(self.worker.vllm_config):
-            reset_compile_wrapper(runner.get_model())
-            if draft_model := getattr(speculator, "model", None):
-                reset_compile_wrapper(draft_model)
-
-        gc.collect()
-        torch.npu.synchronize()
-        torch.npu.empty_cache()
-
+        super()._release_cuda_graphs()
         ACLGraphWrapper.clear_all_graphs()
-        graph_pool = current_platform.get_global_graph_pool()
-        # All model and draft managers must re-capture into the same fresh pool.
-        for manager in graph_managers:
-            if manager.pool is not None:
-                manager.pool = graph_pool
 
     def switch_and_remove(self) -> None:
         super().switch_and_remove()

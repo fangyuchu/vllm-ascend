@@ -93,7 +93,6 @@ class ACLGraphWrapper:
 
     @classmethod
     def clear_all_graphs(cls) -> None:
-        current_platform.reset_global_graph_pool()
         for instance in list(_acl_graph_wrappers):
             instance.clear_graphs()
 
