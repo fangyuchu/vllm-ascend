@@ -1764,6 +1764,7 @@ class NPUWorker(GPUWorker):
             logger.error("query NPU card %s for rank %s fail: %s", card_id, self.local_rank, e)
         return
 
+
 def resolve_card_id_for_health(visible_device_id: int) -> tuple[int | None, str | None]:
     """Map the bound device's chip Phy-ID to the card ID used by npu-smi."""
     try:
