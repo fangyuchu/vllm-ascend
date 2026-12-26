@@ -11,7 +11,10 @@ from vllm.compilation.wrapper import reset_compile_wrapper
 from vllm.config import set_current_vllm_config
 from vllm.distributed import get_dp_group, get_ep_group, get_tp_group
 from vllm.distributed.elastic_ep.elastic_execute import ElasticEPScalingExecutor
+from vllm.distributed.elastic_ep.standby_state import get_standby_ep_group
+from vllm.distributed.parallel_state import _init_stateless_group
 from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
+from vllm.distributed.utils import get_cached_tcp_store_client
 from vllm.platforms import current_platform
 from vllm.utils import is_moe_layer
 from vllm.v1.attention.backend import AttentionImplBase
@@ -19,10 +22,6 @@ from vllm.v1.engine import ReconfigureDistributedRequest
 from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 
 from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
-from vllm_ascend.distributed.elastic_ep.standby_state import (
-    create_ascend_standby_groups,
-    pop_ascend_standby_groups,
-)
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState, AscendEplbState
 from vllm_ascend.distributed.parallel_state import (
     GroupCoordinator,
@@ -49,6 +48,10 @@ def setup_moe_comm_and_quant_method(module: nn.Module) -> None:
 
 
 class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
+    def __init__(self, worker):
+        super().__init__(worker)
+        self._standby_mc2: StatelessGroupCoordinator | None = None
+
     def _transfer_non_expert_weights(
         self,
         model: nn.Module,
@@ -145,15 +148,18 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         use_all2all: bool,
     ) -> None:
         super()._prepare_standby_groups(reconfig_request, use_all2all)
-        new_dp_size = reconfig_request.new_data_parallel_size
-        parallel_config = self.worker.vllm_config.parallel_config
-        new_world_size_across_dp = parallel_config.world_size * new_dp_size
-        # Create the MC2 standby group after the upstream groups (boot order).
-        create_ascend_standby_groups(
-            new_dp_size=new_dp_size,
-            new_world_size_across_dp=new_world_size_across_dp,
-            master_ip=reconfig_request.new_data_parallel_master_ip,
-            coord_store_port=reconfig_request.coord_store_port,
+        standby_ep_group = get_standby_ep_group()
+        assert standby_ep_group is not None
+        coord_store = get_cached_tcp_store_client(
+            reconfig_request.new_data_parallel_master_ip,
+            reconfig_request.coord_store_port,
+        )
+        self._standby_mc2 = _init_stateless_group(
+            [standby_ep_group.ranks],
+            "mc2",
+            reconfig_request.new_data_parallel_master_ip,
+            standby_ep_group.backend,
+            coord_store=coord_store,
         )
 
     def _release_cuda_graphs(self) -> None:
@@ -198,7 +204,9 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         retired_groups = super().switch_and_prepare()
         # Swap in the MC2 standby group; dp_size/dp_rank are read-only V2
         # properties, so no manual refresh is needed here.
-        retired_mc2 = _replace_ascend_active_groups(mc2=pop_ascend_standby_groups())
+        standby_mc2 = self._standby_mc2
+        self._standby_mc2 = None
+        retired_mc2 = _replace_ascend_active_groups(mc2=standby_mc2)
         moe_modules = [module for module in self.worker.model_runner.model.modules() if is_moe_layer(module)]
         for module in moe_modules:
             module.moe_config.tp_group = get_tp_group()

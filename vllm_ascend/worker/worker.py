@@ -385,9 +385,6 @@ class NPUWorker(GPUWorker):
 
         return AscendElasticEPScalingExecutor(self)
 
-    def start_draft_weight_update(self) -> None:
-        raise NotImplementedError("GPUWorker.start_draft_weight_update is not validated on Ascend.")
-
     def uninstall_static_kernel(self):
         import fcntl
         import os
@@ -1766,13 +1763,6 @@ class NPUWorker(GPUWorker):
         except Exception as e:
             logger.error("query NPU card %s for rank %s fail: %s", card_id, self.local_rank, e)
         return
-
-    def elastic_ep_execute(self, execute_method: str, *args, **kwargs):
-        assert self.elastic_ep_executor is not None, (
-            "elastic_ep_execute requires elastic EP to be enabled (--enable-elastic-ep)"
-        )
-        return self.elastic_ep_executor.execute(execute_method, *args, **kwargs)
-
 
 def resolve_card_id_for_health(visible_device_id: int) -> tuple[int | None, str | None]:
     """Map the bound device's chip Phy-ID to the card ID used by npu-smi."""

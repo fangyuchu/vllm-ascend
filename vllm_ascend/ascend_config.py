@@ -1404,6 +1404,12 @@ class AscendConfig:
         if get_ascend_device_type() != AscendDeviceType.A3:
             raise ValueError("Elastic EP is only supported on A3.")
 
+        if self.eplb_config.mode == "static":
+            raise ValueError(
+                "Elastic EP requires dynamic EPLB to create runtime expert-reconfiguration state. "
+                "Set additional_config.eplb_config.mode='dynamic' (the default)."
+            )
+
         if parallel_config.prefill_context_parallel_size > 1:
             raise ValueError(
                 "Elastic EP is not supported with prefill context parallelism "
