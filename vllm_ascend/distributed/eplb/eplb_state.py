@@ -627,13 +627,6 @@ class AscendEplbState(_eplb_state.EplbState):
         """Close the active HIXL session while its process group is still alive."""
         session = self._hixl_session
         if session is None:
-            for model_state in self.model_states.values():
-                communicator = model_state.communicator
-                communicator_session = getattr(communicator, "_session", None)
-                if isinstance(communicator, AscendHixlEplbCommunicator) and communicator_session is not None:
-                    session = communicator_session
-                    break
-        if session is None:
             return
         session.close()
         if self._hixl_session is session:
