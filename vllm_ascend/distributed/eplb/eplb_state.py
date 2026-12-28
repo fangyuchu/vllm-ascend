@@ -261,20 +261,30 @@ def refresh_model_routing_tables(
 
 
 def _get_async_worker_error(state: Any) -> Exception | None:
-    error = getattr(state, "async_worker_fatal_error", None)
+    fatal_error = getattr(state, "async_worker_fatal_error", None)
+    error = fatal_error
     if error is None:
         error = getattr(state, "async_worker_error", None)
-    if error is not None:
-        return error
     recoverable = getattr(state, "async_worker_recoverable_error", None)
-    if recoverable is not None:
-        error, epoch = recoverable
+    if error is None and recoverable is not None:
+        recoverable_error, epoch = recoverable
         if epoch == getattr(state, "ft_reset_epoch", epoch):
-            return error
+            error = recoverable_error
     worker = getattr(state, "async_worker", None)
     if worker is not None and not worker.is_alive():
-        return RuntimeError("EPLB background worker terminated unexpectedly")
-    return None
+        stop_event = getattr(state, "async_worker_stop", None)
+        if stop_event is not None and stop_event.is_set() and fatal_error is None:
+            return None
+        if error is None:
+            error = RuntimeError("EPLB background worker terminated unexpectedly")
+        session = getattr(state, "_hixl_session", None)
+        if session is not None:
+            if session._error is None:
+                session._error = error
+            session._usable = False
+            state.raise_if_close_failed()
+        return error
+    return error
 
 
 def _raise_if_async_worker_stopped(state: Any) -> None:
@@ -604,6 +614,7 @@ class AscendEplbState(_eplb_state.EplbState):
     def close(self) -> None:
         """Close EPLB while its CPU groups and NPU mappings are still alive."""
         self.raise_if_close_failed()
+        _get_async_worker_error(self)
         try:
             self._suspended = True
             self.stop_async_loop()
@@ -739,6 +750,7 @@ class AscendEplbState(_eplb_state.EplbState):
     ) -> None:
         """Advance the custom time axis alongside the upstream load window."""
         self.raise_if_close_failed()
+        _get_async_worker_error(self)
         is_sampling = getattr(self, "_is_load_sampling_step", False) and not is_profile
         should_collect = getattr(self, "_should_collect_local_load", False)
         allgather_record = getattr(self, "allgather_record_tensor", None)
