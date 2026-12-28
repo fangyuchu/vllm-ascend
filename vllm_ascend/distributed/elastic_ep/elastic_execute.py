@@ -9,7 +9,10 @@ from torch.distributed import P2POp
 from vllm.config import set_current_vllm_config
 from vllm.distributed import get_dp_group, get_ep_group, get_tp_group
 from vllm.distributed.elastic_ep.elastic_execute import ElasticEPScalingExecutor
-from vllm.distributed.elastic_ep.standby_state import get_standby_ep_group
+from vllm.distributed.elastic_ep.standby_state import (
+    get_standby_ep_group,
+    get_standby_eplb_group,
+)
 from vllm.distributed.parallel_state import _init_stateless_group
 from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 from vllm.distributed.utils import get_cached_tcp_store_client
@@ -25,6 +28,10 @@ from vllm_ascend.distributed.parallel_state import (
     GroupCoordinator,
     _replace_ascend_active_groups,
     get_mc2_group,
+)
+from vllm_ascend.distributed.stateless_coordinator import (
+    register_stateless_coordinator_pgs,
+    unregister_stateless_coordinator_pgs,
 )
 from vllm_ascend.ops.fused_moe.moe_comm_method import setup_moe_comm_method
 
@@ -130,6 +137,9 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         use_all2all: bool,
     ) -> None:
         super()._prepare_standby_groups(reconfig_request, use_all2all)
+        standby_eplb_group = get_standby_eplb_group()
+        if standby_eplb_group is not None:
+            register_stateless_coordinator_pgs(standby_eplb_group)
         standby_ep_group = get_standby_ep_group()
         assert standby_ep_group is not None
         coord_store = get_cached_tcp_store_client(
@@ -150,6 +160,16 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
 
         super()._release_cuda_graphs()
         ACLGraphWrapper.clear_all_graphs()
+
+    def _destroy_retired_groups(self, groups: tuple[GroupCoordinator | None, ...]) -> None:
+        # Drop retired stateless groups from torch's _world before their PGs
+        # are destroyed; unregistration must never skip the actual destroy.
+        try:
+            for group in groups:
+                if isinstance(group, StatelessGroupCoordinator):
+                    unregister_stateless_coordinator_pgs(group)
+        finally:
+            super()._destroy_retired_groups(groups)
 
     def switch_and_remove(self) -> None:
         # HIXL registrations pin the old expert weights. Release them while the
