@@ -589,12 +589,23 @@ def _wrap_async_worker(original_worker):
     transfer_signature = signature(_async_worker.transfer_layer)
     transfer_stream_parameter = "stream" if "stream" in transfer_signature.parameters else "cuda_stream"
 
-    def _run(state, stream, is_profile):
-        rank = _async_worker.get_eplb_group().device_group.rank()
+    def _run(state, stream, is_profile, rank):
         while state.wait_for_rearrangement(stream):
+            reset_epoch = getattr(
+                state,
+                "_worker_rearrange_epoch",
+                getattr(state, "ft_reset_epoch", 0),
+            )
+            eplb_cpu_group = getattr(state, "_worker_rearrange_group", None)
+            if eplb_cpu_group is None:
+                eplb_cpu_group = _async_worker.get_eplb_group().cpu_group
             eplb_group = _async_worker.get_eplb_group().device_group
-            eplb_cpu_group = _async_worker.get_eplb_group().cpu_group
             for model_state in state.model_states.values():
+                if getattr(state, "ft_reset_epoch", reset_epoch) != reset_epoch:
+                    if eplb_cpu_group is not _async_worker.get_eplb_group().cpu_group:
+                        continue
+                    model_state.rebalanced = False
+                    continue
                 model_state.communicator.set_stream(stream)
                 previous_consumed_event = None
                 with stream if stream is not None else nullcontext():
@@ -604,7 +615,11 @@ def _wrap_async_worker(original_worker):
                     raise ValueError("EPLB planner changed the mapping shape")
                 changed_layers = torch.nonzero((old_mapping != new_mapping).any(dim=1)).flatten().tolist()
                 if not changed_layers:
-                    flag = torch.tensor([int(model_state.rebalanced)], dtype=torch.int32, device="cpu")
+                    flag = torch.tensor(
+                        [int(model_state.rebalanced and getattr(state, "ft_reset_epoch", reset_epoch) == reset_epoch)],
+                        dtype=torch.int32,
+                        device="cpu",
+                    )
                     torch.distributed.all_reduce(flag, group=eplb_cpu_group)
                     if int(flag.item()) != eplb_cpu_group.size():
                         model_state.rebalanced = False
@@ -619,6 +634,10 @@ def _wrap_async_worker(original_worker):
                         consumed_event=consumed_event,
                         is_last_result=True,
                     )
+                    if getattr(state, "ft_reset_epoch", reset_epoch) != reset_epoch:
+                        model_state.pending_result = None
+                        model_state.rebalanced = False
+                        continue
                     consumed_event.wait(stream=stream)
                     assert model_state.pending_result is None
                     continue
@@ -632,7 +651,16 @@ def _wrap_async_worker(original_worker):
                 )
 
                 for index, layer_idx in enumerate(changed_layers):
-                    flag = torch.tensor([int(model_state.rebalanced)], dtype=torch.int32, device="cpu")
+                    if (
+                        getattr(state, "ft_reset_epoch", reset_epoch) != reset_epoch
+                        and eplb_cpu_group is not _async_worker.get_eplb_group().cpu_group
+                    ):
+                        break
+                    flag = torch.tensor(
+                        [int(model_state.rebalanced and getattr(state, "ft_reset_epoch", reset_epoch) == reset_epoch)],
+                        dtype=torch.int32,
+                        device="cpu",
+                    )
                     torch.distributed.all_reduce(flag, group=eplb_cpu_group)
                     if int(flag.item()) != eplb_cpu_group.size():
                         model_state.rebalanced = False
@@ -658,27 +686,33 @@ def _wrap_async_worker(original_worker):
                             communicator.set_consumed_event(None)
                     with gpu_sync_allowed():
                         stream.synchronize()
-                    consumed_event = _async_worker.CpuGpuEvent()
-                    model_state.pending_result = _AscendAsyncLayerResult(
-                        layer_idx=layer_idx,
-                        new_physical_to_logical_map=new_mapping[layer_idx],
-                        new_logical_to_physical_map=new_logical_map[layer_idx],
-                        new_logical_replica_count=new_replica_count[layer_idx],
-                        transfer_metadata=metadata,
-                        consumed_event=consumed_event,
-                        is_last_result=index == len(changed_layers) - 1,
-                    )
-                    consumed_event.wait(stream=stream)
-                    assert model_state.pending_result is None
-                    if isinstance(communicator, AscendHixlEplbCommunicator):
-                        # record() replaces the underlying event. Capture it only
-                        # after wait() has observed the foreground acknowledgement.
-                        previous_consumed_event = consumed_event._event
+                    committed = getattr(state, "ft_reset_epoch", reset_epoch) == reset_epoch
+                    if committed:
+                        consumed_event = _async_worker.CpuGpuEvent()
+                        model_state.pending_result = _AscendAsyncLayerResult(
+                            layer_idx=layer_idx,
+                            new_physical_to_logical_map=new_mapping[layer_idx],
+                            new_logical_to_physical_map=new_logical_map[layer_idx],
+                            new_logical_replica_count=new_replica_count[layer_idx],
+                            transfer_metadata=metadata,
+                            consumed_event=consumed_event,
+                            is_last_result=index == len(changed_layers) - 1,
+                        )
+                        if getattr(state, "ft_reset_epoch", reset_epoch) != reset_epoch:
+                            model_state.pending_result = None
+                            committed = False
+                        else:
+                            consumed_event.wait(stream=stream)
+                            assert model_state.pending_result is None
+                            if isinstance(communicator, AscendHixlEplbCommunicator):
+                                # record() replaces the underlying event. Capture it only
+                                # after wait() has observed the foreground acknowledgement.
+                                previous_consumed_event = consumed_event._event
                     if index == len(changed_layers) - 1:
                         # On both supported lanes, the last workspace move may
                         # use upstream's helper instead of the wrapped commit
                         # path, so report completion from this worker.
-                        if rank == 0:
+                        if rank == 0 and committed:
                             if not _has_explicit_sources(cycle_target):
                                 logger.info(
                                     "%s: model=%s",
@@ -727,17 +761,32 @@ def _wrap_async_worker(original_worker):
         is_profile = bound.arguments["is_profile"]
         if not isinstance(state, AscendEplbState) or is_profile:
             return original_worker(*bound.args, **bound.kwargs)
-        try:
-            return _run(state, stream, is_profile)
-        except Exception as error:
-            if state._hixl_session is not None:
-                # Context restoration and the final stream synchronization also
-                # belong to the migration. Preserve ownership on any failure.
-                session = state._hixl_session
-                if session._error is None:
-                    session._error = error
-                session._usable = False
-            raise
+        rank = _async_worker.get_eplb_group().device_group.rank()
+        while True:
+            try:
+                return _run(state, stream, is_profile, rank)
+            except Exception as error:
+                stop_event = getattr(state, "async_worker_stop", None)
+                if stop_event is not None and stop_event.is_set():
+                    return
+                session = getattr(state, "_hixl_session", None)
+                if session is not None and session._error is not None:
+                    raise
+                parallel_config = getattr(state, "parallel_config", None)
+                if not getattr(parallel_config, "enable_fault_tolerance", False):
+                    raise
+                reset_epoch = getattr(
+                    state,
+                    "_worker_rearrange_epoch",
+                    getattr(state, "ft_reset_epoch", 0),
+                )
+                state.async_worker_recoverable_error = (error, reset_epoch)
+                if getattr(state, "ft_reset_epoch", reset_epoch) != reset_epoch:
+                    state.async_worker_recoverable_error = None
+                logger.exception(
+                    "async loop error; continuing under fault tolerance: %s",
+                    error,
+                )
 
     setattr(_transfer_run_periodically, _PATCH_MARKER, True)
     return _transfer_run_periodically

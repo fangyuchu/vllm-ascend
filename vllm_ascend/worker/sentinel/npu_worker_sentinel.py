@@ -9,11 +9,15 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch_npu
+from torch._C._distributed_c10d import _register_process_group
+from torch.distributed.distributed_c10d import _world
 from vllm.config import LoadConfig, ModelConfig
 from vllm.distributed.eplb.eplb_state import EplbModelState
 from vllm.distributed.parallel_state import (
     get_dp_group,
     get_ep_group,
+    get_eplb_group,
+    get_pp_group,
     get_tp_group,
 )
 from vllm.distributed.utils import set_gloo_backend_timeout
@@ -179,6 +183,18 @@ class WorkerSentinel(GPUWorkerSentinel):
         torch_npu.npu.restart_device(self.device.index)
         torch_npu.distributed.reinit_process_group(None, False)
         torch.npu.synchronize()
+
+    def _reinit_eplb_groups(self, store, round_key: str) -> None:
+        group = get_eplb_group()
+        old_cpu_group = group.cpu_group
+        super()._reinit_eplb_groups(store, round_key)
+        group_name = f"vllm_ft_eplb_{round_key}_{get_pp_group().rank_in_group}"
+        group.cpu_group._set_group_name(group_name)
+        _register_process_group(group_name, group.cpu_group)
+        _world.pg_group_ranks.pop(old_cpu_group, None)
+        _world.pg_group_ranks[group.cpu_group] = {
+            global_rank: group_rank for group_rank, global_rank in enumerate(group.ranks)
+        }
 
     def retry(self, ft_request: FaultToleranceRequest):
         """Coordinate device, worker and transfer recovery before leaving quarantine."""

@@ -590,6 +590,22 @@ def test_hixl_worker_setup_failure_exits_before_releasing_storage(entry):
     session.close.assert_not_called()
 
 
+def test_normal_async_worker_stop_does_not_fail_hixl_session():
+    state = _shutdown_state()
+    stop_event = threading.Event()
+    stop_event.set()
+    state.async_worker_stop = stop_event
+    state.async_worker = SimpleNamespace(is_alive=lambda: False)
+    session = MagicMock(spec=_HixlSession)
+    session._error = None
+    session._usable = True
+    state._hixl_session = session
+
+    assert eplb_state._get_async_worker_error(state) is None
+    assert session._error is None
+    assert session._usable
+
+
 @pytest.mark.parametrize("entry", ["step", "ready", "close"])
 def test_failed_shared_session_exits_from_foreground_before_reusing_resources(entry):
     state = _shutdown_state()

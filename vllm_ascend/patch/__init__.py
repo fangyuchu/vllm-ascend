@@ -218,7 +218,9 @@
 #       Expose EPLB capability only inside vllm.config.parallel and refresh the
 #       Ascend lookup after an async layer commit. Router behavior and load
 #       scope are owned by downstream instances rather than patched upstream
-#       classes; upstream torch.distributed communication runs over HCCL.
+#       classes; upstream torch.distributed communication runs over HCCL. The
+#       Ascend async worker binds STAIR rearrangements to the fault-tolerance
+#       epoch/group and reports recoverable failures through readiness.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/49700
 #    Related RFC:
