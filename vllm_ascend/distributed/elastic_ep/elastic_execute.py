@@ -27,22 +27,6 @@ from vllm_ascend.distributed.parallel_state import (
     get_mc2_group,
 )
 from vllm_ascend.ops.fused_moe.moe_comm_method import setup_moe_comm_method
-from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicFusedMoEMethod
-
-
-def setup_moe_comm_and_quant_method(module: nn.Module) -> None:
-    if isinstance(
-        quant_method := getattr(module.routed_experts.quant_method, "quant_method", None),
-        AscendW8A8DynamicFusedMoEMethod,
-    ):
-        try:
-            device_group = get_mc2_group().device_group
-            local_rank = get_mc2_group().rank_in_group
-            backend = device_group._get_backend(torch.device("npu"))
-            quant_method.moe_all_to_all_group_name = backend.get_hccl_comm_name(local_rank)
-        except AttributeError:
-            quant_method.moe_all_to_all_group_name = ""
-    setup_moe_comm_method(module.moe_config)
 
 
 class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
@@ -181,15 +165,16 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         self._standby_mc2 = None
         retired_mc2 = _replace_ascend_active_groups(mc2=standby_mc2)
         moe_modules = [module for module in self.worker.model_runner.model.modules() if is_moe_layer(module)]
-        for module in moe_modules:
-            module.moe_config.tp_group = get_tp_group()
-            module.moe_config.dp_group = get_dp_group()
-            module.moe_config.ep_group = get_ep_group()
-            module.moe_config.mc2_group = get_mc2_group()
-            layer_state = module.eplb_state
-            if isinstance(layer_state, AscendEplbLayerState):
-                layer_state.set_local_expert_count(module.moe_config.num_local_experts)
-        self._setup_moe_comm_and_quant_method()
+        with set_current_vllm_config(self.worker.vllm_config):
+            for module in moe_modules:
+                module.moe_config.tp_group = get_tp_group()
+                module.moe_config.dp_group = get_dp_group()
+                module.moe_config.ep_group = get_ep_group()
+                module.moe_config.mc2_group = get_mc2_group()
+                layer_state = module.eplb_state
+                if isinstance(layer_state, AscendEplbLayerState):
+                    layer_state.set_local_expert_count(module.moe_config.num_local_experts)
+                setup_moe_comm_method(module.moe_config)
         eplb_state = self.worker.model_runner.eplb_state
         if isinstance(eplb_state, AscendEplbState):
             eplb_state.activate_hixl_session(self.worker.model_runner.model_config)
@@ -262,7 +247,10 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
 
     def receive_expert_mapping(self) -> torch.Tensor:
         mapping = super().receive_expert_mapping()
-        self._setup_moe_comm_and_quant_method()
+        moe_modules = [module for module in self.worker.get_model().modules() if is_moe_layer(module)]
+        with set_current_vllm_config(self.worker.vllm_config):
+            for module in moe_modules:
+                setup_moe_comm_method(module.moe_config)
         return mapping
 
     def _warm_target_groups(self, dp_group, ep_group) -> None:
@@ -272,9 +260,3 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
     def warmup_new_worker(self) -> None:
         # Ascend skips the upstream kernel warmup.
         pass
-
-    def _setup_moe_comm_and_quant_method(self) -> None:
-        moe_modules = [module for module in self.worker.get_model().modules() if is_moe_layer(module)]
-        for module in moe_modules:
-            with set_current_vllm_config(self.worker.vllm_config):
-                setup_moe_comm_and_quant_method(module)
