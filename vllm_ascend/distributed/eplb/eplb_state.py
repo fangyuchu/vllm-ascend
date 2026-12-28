@@ -37,6 +37,10 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from vllm_ascend import ascend_config
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
+from vllm_ascend.distributed.elastic_ep.reconfigure import (
+    ElasticEPReconfigureAction,
+    plan_elastic_ep_initial_layout,
+)
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator, _HixlSession
 from vllm_ascend.distributed.eplb.placement import PlacementExporter
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
@@ -932,6 +936,77 @@ class AscendEplbState(_eplb_state.EplbState):
         if isinstance(retired, AscendHixlEplbCommunicator) and retired is not communicator:
             self.close_hixl_session()
         super().update_communicator(model_config, communicator)
+
+    def rearrange_for_elastic_ep(
+        self,
+        action: ElasticEPReconfigureAction,
+        rank_mapping: dict[int, int] | None = None,
+    ) -> None:
+        """Regenerate the startup placement required by an EEP resize.
+
+        This path does not collect request-load statistics. EEP must make the
+        new topology usable even when the newly added ranks have not served a
+        request. Every layer is reset to the same startup layout for the target
+        topology. The normal load-driven policy can optimize it on its next
+        scheduled rearrangement.
+        """
+        if self._suspended or getattr(self, "static_mode", False):
+            return
+        action = ElasticEPReconfigureAction(action)
+        if action is ElasticEPReconfigureAction.SCALE_UP and rank_mapping is not None:
+            raise ValueError("scale-up must not provide a rank_mapping")
+        if action is ElasticEPReconfigureAction.SCALE_DOWN and rank_mapping is None:
+            raise ValueError("scale-down requires a rank_mapping")
+
+        ep_group = get_ep_group().device_group
+        ep_size = ep_group.size()
+        targets: list[tuple[Any, torch.Tensor]] = []
+        for model_state in self.model_states.values():
+            num_layers, num_physical_experts = model_state.physical_to_logical_map.shape
+            target = plan_elastic_ep_initial_layout(
+                action,
+                num_layers=num_layers,
+                num_experts=model_state.model.num_logical_experts,
+                current_num_ranks=ep_size,
+                current_num_physical_experts=num_physical_experts,
+                rank_mapping=rank_mapping,
+            )
+            target_tensor = torch.tensor(
+                target,
+                dtype=model_state.physical_to_logical_map.dtype,
+                device="cpu",
+            )
+            targets.append((model_state, target_tensor))
+
+            committed_ratios = getattr(model_state, "_last_committed_mean_ratios", None)
+            if committed_ratios is not None:
+                committed_ratios.fill(np.nan)
+
+        if self.is_async:
+            for model_state, target in targets:
+                model_state._eep_reconfigure_target = target
+                model_state.rebalanced = True
+                model_state.num_committed_layers = 0
+                model_state.worker_progress = -1
+            self.rearrange_event.record()
+        else:
+            for model_state, target in targets:
+                assert model_state.communicator is not None
+                _eplb_state.rearrange_expert_weights_inplace(
+                    model_state.physical_to_logical_map,
+                    target,
+                    model_state.model.expert_weights,
+                    model_state.expert_buffer,
+                    ep_group,
+                    model_state.communicator,
+                    is_profile=False,
+                    rank_mapping=rank_mapping,
+                )
+                model_state._commit_eplb_maps(target)
+            for model_state, _ in targets:
+                refresh_model_routing_tables(model_state)
+
+        self._has_fresh_recorded_load = False
 
     def rearrange(
         self,

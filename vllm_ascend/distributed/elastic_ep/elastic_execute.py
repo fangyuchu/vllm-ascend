@@ -13,11 +13,13 @@ from vllm.distributed.elastic_ep.standby_state import get_standby_ep_group
 from vllm.distributed.parallel_state import _init_stateless_group
 from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 from vllm.distributed.utils import get_cached_tcp_store_client
+from vllm.logger import logger
 from vllm.utils import is_moe_layer
 from vllm.v1.attention.backend import AttentionImplBase
 from vllm.v1.engine import ReconfigureDistributedRequest
 
 from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
+from vllm_ascend.distributed.elastic_ep.reconfigure import ElasticEPReconfigureAction
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState, AscendEplbState
 from vllm_ascend.distributed.parallel_state import (
     GroupCoordinator,
@@ -214,6 +216,37 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         if not is_existing_worker:
             self._close_hixl_session()
         super().commit_scale_up(is_existing_worker)
+
+    def _perform_eplb_reshuffle(
+        self,
+        rank_mapping: dict[int, int] | None = None,
+        async_op: bool = False,
+    ) -> None:
+        """Run an EEP topology placement instead of a load-driven policy pass."""
+        if get_ep_group().rank == 0:
+            logger.info("[Elastic EP] Starting expert resharding...")
+
+        eplb_state = self.worker.model_runner.eplb_state
+        assert eplb_state is not None
+        action = (
+            ElasticEPReconfigureAction.SCALE_DOWN if rank_mapping is not None else ElasticEPReconfigureAction.SCALE_UP
+        )
+
+        is_async_enabled = eplb_state.is_async
+        run_async = async_op and is_async_enabled
+        eplb_state.is_async = run_async
+        eplb_state.rearrange_for_elastic_ep(action=action, rank_mapping=rank_mapping)
+        if not run_async:
+            torch.accelerator.synchronize()
+
+        eplb_state.expert_rearrangement_step = 0
+        eplb_state.is_async = is_async_enabled
+        eplb_state.start_async_loop()
+        if get_ep_group().rank == 0:
+            logger.info(
+                "[Elastic EP] Expert resharding %s",
+                "scheduled" if run_async else "completed",
+            )
 
     def commit_scale_down(self, new_dp_size: int, removing: bool) -> None:
         self.perform_scale_down_eplb_reshuffle(new_dp_size)

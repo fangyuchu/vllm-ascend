@@ -304,8 +304,8 @@ class StairEplbPolicy(AbstractEplbPolicy):
             raise ValueError("STAIR requires the current expert placement")
 
         current_map = old_global_expert_indices.cpu()
-        if current_map.ndim != 2 or current_map.shape[1] < num_replicas:
-            raise ValueError("current expert placement must be [layers, num_replicas]")
+        if current_map.ndim != 2 or current_map.shape[1] != num_replicas:
+            raise ValueError("current expert placement must match the target rank capacity")
         if isinstance(stats, PreparedLoadStats):
             if stats.values.device.type != "cpu" or stats.sample_counts is None:
                 raise ValueError("prepared STAIR statistics require CPU values and sample counts")
@@ -321,13 +321,6 @@ class StairEplbPolicy(AbstractEplbPolicy):
 
         map_dtype = current_map.dtype
         current_np = current_map.numpy()
-        if current_np.shape[1] > num_replicas:
-            current_np = self._fit_scale_down_placement(
-                current_np,
-                num_replicas=num_replicas,
-                num_ranks=num_ranks,
-                num_experts=logical_load_values.shape[2],
-            )
         current_placement = current_np.reshape(current_map.shape[0], num_ranks, num_replicas // num_ranks)
         if last_committed_mean_ratios is None:
             last_committed_mean_ratios = np.full(current_placement.shape[0], np.nan)
@@ -434,52 +427,6 @@ class StairEplbPolicy(AbstractEplbPolicy):
         if np.any(replica_counts == 0) or any(len(set(rank)) != len(rank) for rank in populated):
             raise ValueError("rank_expert_ids must cover every expert without rank-local duplicates")
         return replica_counts
-
-    @classmethod
-    def _fit_scale_down_placement(
-        cls,
-        current_map: np.ndarray,
-        *,
-        num_replicas: int,
-        num_ranks: int,
-        num_experts: int,
-    ) -> np.ndarray:
-        """Build a scale-down seed that preserves every logical expert."""
-        if num_replicas < num_experts:
-            raise ValueError("scaled-down placement does not have enough slots to preserve every expert")
-        slots_per_rank = num_replicas // num_ranks
-        if current_map.shape[1] % slots_per_rank:
-            raise ValueError("current expert placement does not match the scaled-down rank capacity")
-        old_ranks = current_map.shape[1] // slots_per_rank
-        if old_ranks <= num_ranks:
-            raise ValueError("current expert placement does not match the scaled-down rank capacity")
-
-        old_placement = current_map.reshape(current_map.shape[0], old_ranks, slots_per_rank)
-        new_placement = old_placement[:, :num_ranks].copy()
-        for layer_id in range(current_map.shape[0]):
-            cls.placement_replica_counts(old_placement[layer_id], num_experts)
-            seed = new_placement[layer_id]
-            valid = seed[seed >= 0].astype(np.int64, copy=False)
-            missing = np.flatnonzero(np.bincount(valid, minlength=num_experts) == 0)
-            if not missing.size:
-                continue
-
-            replaceable: list[tuple[int, int]] = [(int(rank), int(slot)) for rank, slot in np.argwhere(seed == -1)]
-            positions_by_expert: dict[int, list[tuple[int, int]]] = {}
-            for rank in range(num_ranks):
-                for slot, expert in enumerate(seed[rank]):
-                    if expert >= 0:
-                        positions_by_expert.setdefault(int(expert), []).append((rank, slot))
-            for positions in positions_by_expert.values():
-                replaceable.extend(positions[1:])
-
-            if len(replaceable) < missing.size:
-                raise ValueError("scaled-down placement cannot preserve every expert")
-            for missing_expert, (rank, slot) in zip(missing, replaceable):
-                seed[rank, slot] = missing_expert
-            cls.placement_replica_counts(seed, num_experts)
-
-        return new_placement.reshape(current_map.shape[0], num_replicas)
 
     @classmethod
     def placement_imbalance(
