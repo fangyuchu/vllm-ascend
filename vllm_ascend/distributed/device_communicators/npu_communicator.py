@@ -186,7 +186,8 @@ class NPUCommunicator(DeviceCommunicatorBase):
 
         # Create pyhccl_comm handle for batch_transfer_weights in elastic_ep
         self.pyhccl_comm: PyHcclCommunicator | None = None
-        if self.world_size > 1 and tcp_store_group is not None:
+        is_stateless_dp_group = tcp_store_group is not None and unique_name.split(":", 1)[0] == "dp"
+        if self.world_size > 1 and is_stateless_dp_group:
             # Stateless groups are created before they become active. Defer the
             # first collective to actual use to avoid init-time HCCL deadlocks.
             self.pyhccl_comm = PyHcclCommunicator(
