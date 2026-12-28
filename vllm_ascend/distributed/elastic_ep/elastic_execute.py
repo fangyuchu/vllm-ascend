@@ -152,12 +152,18 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         ACLGraphWrapper.clear_all_graphs()
 
     def switch_and_remove(self) -> None:
+        # HIXL registrations pin the old expert weights. Release them while the
+        # old process groups are still alive and before upstream frees them.
+        self._close_hixl_session()
         super().switch_and_remove()
         retired_mc2 = _replace_ascend_active_groups(mc2=None)
         if retired_mc2 is not None:
             retired_mc2.destroy()
 
     def switch_and_prepare(self) -> tuple[GroupCoordinator | None, ...]:
+        # The old weights and their HIXL registrations must be released before
+        # upstream replaces the model tensors, but while the old groups exist.
+        self._close_hixl_session()
         retired_groups = super().switch_and_prepare()
         # Swap in the MC2 standby group; dp_size/dp_rank are read-only V2
         # properties, so no manual refresh is needed here.
@@ -193,15 +199,6 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         if isinstance(eplb_state, AscendEplbState):
             eplb_state.close_hixl_session()
 
-    def broadcast_expert_mapping(self) -> None:
-        super().broadcast_expert_mapping()
-        self._close_hixl_session()
-
-    def commit_scale_up(self, is_existing_worker: bool) -> None:
-        if not is_existing_worker:
-            self._close_hixl_session()
-        super().commit_scale_up(is_existing_worker)
-
     def _perform_eplb_reshuffle(
         self,
         rank_mapping: dict[int, int] | None = None,
@@ -232,18 +229,6 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
                 "[Elastic EP] Expert resharding %s",
                 "scheduled" if run_async else "completed",
             )
-
-    def commit_scale_down(self, new_dp_size: int, removing: bool) -> None:
-        self.perform_scale_down_eplb_reshuffle(new_dp_size)
-        # EPLB transfers are complete; release the HIXL-pinned segments before
-        # the topology switch frees or replaces their backing weights.
-        self._close_hixl_session()
-        if removing:
-            self.switch_and_remove()
-        else:
-            retired_groups = self.switch_and_prepare()
-            self.warm_and_capture()
-            self._start_group_cleanup(retired_groups)
 
     def receive_expert_mapping(self) -> torch.Tensor:
         mapping = super().receive_expert_mapping()
