@@ -197,7 +197,9 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
             "expert_token_nums_type": expert_token_nums_type,
         }
         if self.fault_tolerance_enabled:
-            kwargs_mc2["elastic_info"] = get_ep_all2all_manager().get_elastic_info()
+            # Each model masks dead ranks with its own expert count, so ask for
+            # the entry matching this layer's global physical expert count.
+            kwargs_mc2["elastic_info"] = get_ep_all2all_manager().get_elastic_info(self.moe_expert_num)
         if self.global_bs == 0:
             kwargs_mc2["x_active_mask"] = token_dispatch_input.routing.mc2_mask
 
@@ -328,7 +330,7 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         if self.fault_tolerance_enabled:
             # The combine's alltoallv spans the same EP group and must
             # exclude dead ranks with the identical elastic_info tensor.
-            kwargs_mc2["elastic_info"] = get_ep_all2all_manager().get_elastic_info()
+            kwargs_mc2["elastic_info"] = get_ep_all2all_manager().get_elastic_info(self.moe_expert_num)
         if self.global_bs == 0:
             kwargs_mc2["x_active_mask"] = combine_metadata.mc2_mask
 

@@ -132,6 +132,40 @@ def test_mc2_elastic_info_stays_dense_and_keeps_its_address():
     assert manager.get_elastic_info().data_ptr() == address
 
 
+def test_mc2_elastic_info_is_per_model_slot_count():
+    """A drafter with a different expert width masks dead ranks with its own count."""
+    manager = _NpuAll2AllManager(4, torch.device("cpu"))
+    manager.set_num_local_physical_experts(8)  # target: 8 slots per EP rank
+    manager.register_elastic_info(2)  # drafter: 2 slots per EP rank
+    assert manager.has_elastic_info(8) and manager.has_elastic_info(2)
+    assert not manager.has_elastic_info(4)
+
+    target = manager.get_elastic_info(8 * 4)
+    drafter = manager.get_elastic_info(2 * 4)
+    assert target is not drafter
+    target_address, drafter_address = target.data_ptr(), drafter.data_ptr()
+
+    manager.update_mask(1)
+    assert manager.get_elastic_info().tolist() == [1, 3, 0, 24, 0, -1, 1, 2, 0, 2, 3, -1]
+    assert manager.get_elastic_info(32).tolist() == [1, 3, 0, 24, 0, -1, 1, 2, 0, 2, 3, -1]
+    assert manager.get_elastic_info(8).tolist() == [1, 3, 0, 6, 0, -1, 1, 2, 0, 2, 3, -1]
+    # Captured graphs keep the storage they were captured with.
+    assert manager.get_elastic_info(32) is target and target.data_ptr() == target_address
+    assert manager.get_elastic_info(8) is drafter and drafter.data_ptr() == drafter_address
+
+
+def test_mc2_elastic_info_rejects_unregistered_model_after_a_fault():
+    manager = _NpuAll2AllManager(4, torch.device("cpu"))
+    manager.set_num_local_physical_experts(8)
+    # Before any fault every entry is all-zero, so the legacy tensor is equivalent.
+    assert manager.get_elastic_info(16) is manager.get_elastic_info()
+    manager.update_mask(1)
+    with pytest.raises(RuntimeError, match="elastic_info"):
+        manager.get_elastic_info(16)
+    with pytest.raises(ValueError, match="do not divide the EP world size"):
+        manager.get_elastic_info(6)
+
+
 @pytest.mark.parametrize("instruction", ["retry", "scale_down"])
 def test_mega_moe_retry_synchronizes_before_leaving_quarantine(instruction):
     sentinel = object.__new__(WorkerSentinel)
