@@ -34,7 +34,6 @@ from vllm_ascend.distributed.stateless_coordinator import (
 )
 from vllm_ascend.ops.fused_moe.moe_comm_method import setup_moe_comm_method
 
-
 _ELASTIC_EP_RUNTIME_TENSOR_NAMES = frozenset(
     {
         "ascend_mc2_mask",
