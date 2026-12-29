@@ -682,17 +682,34 @@ class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
         self._cpu_group = cpu_group
         self._rank = cpu_group.rank()
         self._world_size = cpu_group.size()
+        self._session: _HixlSession | None = None
+        self._remote_send_meta: dict[int, _ExpertMetadata] = {}
+        self._stream: torch.Stream | None = None
+        self._consumed_event: torch.Event | None = None
+        self._expert_to_src_row: list[dict[int, int]] | None = None
+        self._layer_idx: int | None = None
+        self._pending_reads: dict[int, list[tuple[int, int, int]]] = {}
+        self._pending_bytes = 0
+        self._all_expert_weights: Sequence[Sequence[Any]] = ()
+        self._expert_buffer: tuple[Any, ...] = ()
+        self.set_expert_tensors(all_expert_weights, expert_buffer)
+
+    def set_expert_tensors(
+        self,
+        all_expert_weights: Sequence[Sequence[Any]],
+        expert_buffer: Sequence[Any],
+    ) -> None:
+        """Bind the model tensors that the next HIXL session will register."""
+        if self._session is not None:
+            raise RuntimeError("Cannot replace expert tensors while a HIXL session is active")
         self._all_expert_weights = all_expert_weights
         # HIXL READs land in the buffer of every layout, so the session has to register all of them.
         group_buffers = self._init_receive_buffers(expert_buffer, all_expert_weights)
         self._expert_buffer = tuple(view for group in group_buffers for view in group)
-        self._stream: torch.Stream | None = None
-        self._consumed_event: torch.Event | None = None
-        self._session: _HixlSession | None = None
-        self._remote_send_meta: dict[int, _ExpertMetadata] = {}
-        self._expert_to_src_row: list[dict[int, int]] | None = None
-        self._layer_idx: int | None = None
-        self._pending_reads: dict[int, list[tuple[int, int, int]]] = {}
+        self._remote_send_meta.clear()
+        self._expert_to_src_row = None
+        self._layer_idx = None
+        self._pending_reads.clear()
         self._pending_bytes = 0
 
     def _prepare(self) -> None:
@@ -771,9 +788,10 @@ class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
         return local_meta
 
     def set_stream(self, stream: torch.Stream | None) -> None:
-        # HIXL owns its streams; restore the engine's initialization context.
-        self._require_session()._set_hixl_context()
         self._stream = stream
+        session = self._require_session()
+        # HIXL owns its streams; restore the engine's initialization context.
+        session._set_hixl_context()
 
     def set_consumed_event(self, event: torch.Event | None) -> None:
         """Set the recorded buffer-consumption dependency for one layer."""

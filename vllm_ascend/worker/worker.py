@@ -37,7 +37,12 @@ from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.config.profiler import validate_profile_prefix
-from vllm.distributed import ensure_model_parallel_initialized, get_pcp_group, init_distributed_environment
+from vllm.distributed import (
+    ensure_model_parallel_initialized,
+    get_eplb_group,
+    get_pcp_group,
+    init_distributed_environment,
+)
 from vllm.distributed.ec_transfer import (
     ensure_ec_transfer_initialized,
     ensure_ec_transfer_shutdown,
@@ -52,6 +57,7 @@ from vllm.distributed.kv_transfer import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
 from vllm.distributed.parallel_state import Handle, get_pp_group, get_tp_group, get_world_group
+from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -119,6 +125,9 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
+from vllm_ascend.distributed.stateless_coordinator import (
+    register_stateless_coordinator_pgs,
+)
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -374,8 +383,12 @@ class NPUWorker(GPUWorker):
     def save_tensorized_model(self, tensorizer_config: "TensorizerConfig") -> None:
         raise NotImplementedError("GPUWorker.save_tensorized_model is not validated on Ascend.")
 
-    def elastic_ep_execute(self, execute_method: str, *args, **kwargs):
-        raise NotImplementedError("GPUWorker.elastic_ep_execute is not validated on Ascend.")
+    def _make_elastic_ep_executor(self):
+        if not self.parallel_config.enable_elastic_ep:
+            return None
+        from vllm_ascend.distributed.elastic_ep.elastic_execute import AscendElasticEPScalingExecutor
+
+        return AscendElasticEPScalingExecutor(self)
 
     def uninstall_static_kernel(self):
         import fcntl
@@ -570,6 +583,11 @@ class NPUWorker(GPUWorker):
 
         if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
             weight_transfer_engine.shutdown()
+
+        # Wait for the Elastic EP async group-cleanup thread before the
+        # worker (and its device context) goes away.
+        if elastic_ep_executor := getattr(self, "elastic_ep_executor", None):
+            elastic_ep_executor.shutdown()
 
         if model_runner := getattr(self, "model_runner", None):
             shutdown_fn = getattr(model_runner, "shutdown", None)
@@ -1099,7 +1117,7 @@ class NPUWorker(GPUWorker):
             output.__class__ = AscendAsyncOutput
         return output
 
-    def load_model(self) -> None:
+    def load_model(self, *, load_dummy_weights: bool = False) -> None:
         if self.vllm_config.model_config.enable_sleep_mode:
             allocator = CaMemAllocator.get_instance()
             context = allocator.use_memory_pool(tag="weights")
@@ -1121,12 +1139,13 @@ class NPUWorker(GPUWorker):
             if self.vllm_config.model_config.enable_sleep_mode and not vllm_version_is("0.35.0"):
                 # Runtime state must survive a weights-only reload.
                 self.model_runner.load_model(
+                    load_dummy_weights=load_dummy_weights,
                     weights_allocation_context=context,
                     runtime_allocation_context=allocator.use_memory_pool(tag="runtime"),
                 )
             else:
                 with context:
-                    self.model_runner.load_model()
+                    self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
@@ -1696,6 +1715,13 @@ class NPUWorker(GPUWorker):
             )
         init_ascend_model_parallel(self.parallel_config, self.vllm_config.engram_config)
         ensure_ec_transfer_initialized(self.vllm_config)
+        if self.parallel_config.enable_elastic_ep:
+            # Register the stateless EPLB group for the module-level torch APIs
+            # used by the HIXL session / dynamic-EPLB P2P transfer. Retired
+            # groups are unregistered in _destroy_retired_groups.
+            eplb_group = get_eplb_group()
+            if isinstance(eplb_group, StatelessGroupCoordinator):
+                register_stateless_coordinator_pgs(eplb_group)
 
     def _refresh_recurrent_gate_biases(self) -> None:
         # TODO: Once recurrentGDN supports BF16 self.dt_bias and GDN uses it directly,

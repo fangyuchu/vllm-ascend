@@ -15,9 +15,12 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from collections.abc import Sequence
+
 import torch
 import torch.distributed as dist
 from vllm.distributed.device_communicators.base_device_communicator import DeviceCommunicatorBase
+from vllm.distributed.utils import StatelessProcessGroup
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -25,6 +28,8 @@ from vllm_ascend.distributed.device_communicators.int8_all_reduce import (
     QuantizedAllReduce,
 )
 from vllm_ascend.distributed.device_communicators.mxfp8_all_reduce import Mxfp8AllReduce
+from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
+from vllm_ascend.utils import current_stream
 
 
 class _NpuAll2AllManager:
@@ -149,6 +154,15 @@ class _NpuAll2AllManager:
         )
         self._elastic_info.copy_(self._elastic_info_host, non_blocking=True)
 
+    # Elastic-EP hooks that upstream calls unconditionally. NPU routes MoE
+    # communication through MC2/all_gather and never reuses kernels across EP
+    # rank changes, so these are no-ops.
+    def stage_ep_size(self) -> None:
+        pass
+
+    def commit_ep_size(self) -> None:
+        pass
+
 
 class NPUCommunicator(DeviceCommunicatorBase):
     def __init__(
@@ -157,6 +171,9 @@ class NPUCommunicator(DeviceCommunicatorBase):
         device: torch.device | None = None,
         device_group: dist.ProcessGroup | None = None,
         unique_name: str = "",
+        global_ranks: list[int] | None = None,
+        global_world_size: int | None = None,
+        tcp_store_group: StatelessProcessGroup | None = None,
         use_all2all: bool = False,
     ):
         super().__init__(
@@ -164,9 +181,24 @@ class NPUCommunicator(DeviceCommunicatorBase):
             device,
             device_group,
             unique_name,
+            global_ranks,
+            global_world_size,
             use_all2all=use_all2all,
         )
         self.device = torch.npu.current_device()
+
+        # Create pyhccl_comm handle for batch_transfer_weights in elastic_ep
+        self.pyhccl_comm: PyHcclCommunicator | None = None
+        is_stateless_dp_group = tcp_store_group is not None and unique_name.split(":", 1)[0] == "dp"
+        if self.world_size > 1 and is_stateless_dp_group:
+            # Stateless groups are created before they become active. Defer the
+            # first collective to actual use to avoid init-time HCCL deadlocks.
+            self.pyhccl_comm = PyHcclCommunicator(
+                group=tcp_store_group,
+                device=self.device,
+                warmup=False,
+            )
+
         self.ca_comm = None
         # vLLM #53576 reads this CUDA-only communicator during graph capture.
         # Keep the shared coordinator protocol available without enabling the
@@ -226,3 +258,28 @@ class NPUCommunicator(DeviceCommunicatorBase):
             return self.quantized_ar.all_reduce(input_)
         # vLLM registers all_reduce as an out-of-place custom op.
         return super().all_reduce(input_.clone())
+
+    def destroy(self):
+        if self.pyhccl_comm is not None:
+            self.pyhccl_comm.close()
+            self.pyhccl_comm = None
+
+    def transfer_tensors(
+        self,
+        tensors: Sequence[torch.Tensor],
+        peer_rank: int,
+        is_sender: bool,
+    ) -> None:
+        pyhccl_comm = self.pyhccl_comm
+        if pyhccl_comm is not None and not pyhccl_comm.disabled:
+            stream = current_stream()
+            for tensor in tensors:
+                transfer_tensor = tensor.contiguous()
+                if is_sender:
+                    pyhccl_comm.send(transfer_tensor, peer_rank, stream)
+                else:
+                    pyhccl_comm.recv(transfer_tensor, peer_rank, stream)
+                    if transfer_tensor is not tensor:
+                        tensor.copy_(transfer_tensor)
+        else:
+            raise ValueError("No PyHccl communicator found")

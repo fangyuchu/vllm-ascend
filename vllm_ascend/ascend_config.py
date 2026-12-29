@@ -1246,6 +1246,7 @@ class AscendConfig:
 
         self._validate_mc2_comm_alg(vc)
         self._validate_megamoe_shared_expert_fusion(vc)
+        self._validate_elastic_ep(vc)
 
         # mega_moe_max_tokens range (0 = let the MegaMoe operator auto-compute)
         if self.mega_moe_max_tokens < 0:
@@ -1392,6 +1393,27 @@ class AscendConfig:
             raise NotImplementedError(
                 "enable_fused_mc2=3 (MegaMoe shared-expert fusion) does not support latent-MoE models "
                 "such as Kimi K3. Set additional_config.enable_fused_mc2 to 0, 1, or 2."
+            )
+
+    def _validate_elastic_ep(self, vllm_config: VllmConfig) -> None:
+        parallel_config = vllm_config.parallel_config
+        if not parallel_config.enable_elastic_ep:
+            return
+        from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+
+        if get_ascend_device_type() != AscendDeviceType.A3:
+            raise ValueError("Elastic EP is only supported on A3.")
+
+        if self.eplb_config.mode == "static":
+            raise ValueError(
+                "Elastic EP requires dynamic EPLB to create runtime expert-reconfiguration state. "
+                "Set additional_config.eplb_config.mode='dynamic' (the default)."
+            )
+
+        if parallel_config.prefill_context_parallel_size > 1:
+            raise ValueError(
+                "Elastic EP is not supported with prefill context parallelism "
+                f"(prefill_context_parallel_size={parallel_config.prefill_context_parallel_size})."
             )
 
     def _validate_sparse_packed_kv_offload_compatibility(self, is_hif8_c8_kv_quant) -> None:

@@ -40,6 +40,7 @@ from vllm_ascend.distributed.eplb.eplb_state import (
     refresh_model_routing_tables,
 )
 from vllm_ascend.distributed.eplb.explicit_transfer import stage_explicit_layer_transfer
+from vllm_ascend.distributed.eplb.initial_layout import build_distributed_initial_expert_map
 from vllm_ascend.distributed.eplb.placement import ACTIVE_STATIC_CONTROLLER
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 
@@ -373,25 +374,13 @@ def _build_distributed_initial_expert_map(
     num_redundant_experts: int,
     ep_size: int | None = None,
 ) -> Sequence[int]:
-    """Spread initial redundant experts across EP ranks."""
     if ep_size is None:
         ep_size = EXPERT_MAPPING_EP_SIZE.get()
-    if num_redundant_experts == 0:
-        return list(range(num_routed_experts))
-    num_physical_experts = num_routed_experts + num_redundant_experts
-    if num_routed_experts < 1 or ep_size < 1 or num_physical_experts % ep_size:
-        raise ValueError("Physical experts must be divisible by a positive EP size")
-
-    slots_per_rank = num_physical_experts // ep_size
-    result: list[int] = []
-    primary_begin = 0
-    for rank in range(ep_size):
-        redundant_count = num_redundant_experts // ep_size + (rank < num_redundant_experts % ep_size)
-        primary_end = primary_begin + slots_per_rank - redundant_count
-        result.extend(range(primary_begin, primary_end))
-        result.extend((primary_end + index) % num_routed_experts for index in range(redundant_count))
-        primary_begin = primary_end
-    return result
+    return build_distributed_initial_expert_map(
+        num_routed_experts,
+        num_redundant_experts,
+        ep_size,
+    )
 
 
 def _with_expert_mapping_ep_size(original, ep_size_getter):
@@ -491,9 +480,15 @@ def _wrap_async_rebalance(original_rebalance):
         eplb_state = bound.arguments["eplb_state"]
         communicator = model_state.communicator
         _clear_transfer_target(communicator)
+        direct_target = getattr(model_state, "_eep_reconfigure_target", None)
         prepared_stats = getattr(model_state, "_policy_load_stats", None)
         eplb_stats = model_state.eplb_stats
-        if (
+        if direct_target is not None:
+            model_state.__dict__.pop("_eep_reconfigure_target", None)
+            if direct_target.device.type != "cpu":
+                raise RuntimeError("Elastic EP topology target must be on the CPU")
+            target = direct_target
+        elif (
             prepared_stats is None
             or eplb_stats is None
             or prepared_stats.values is not eplb_stats.global_expert_load_window

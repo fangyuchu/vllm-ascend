@@ -91,6 +91,11 @@ class ACLGraphWrapper:
     guaranteed when VLLM_LOGGING_LEVEL == "DEBUG".
     """
 
+    @classmethod
+    def clear_all_graphs(cls) -> None:
+        for instance in list(_acl_graph_wrappers):
+            instance.clear_graphs()
+
     def __init__(
         self,
         runnable: Callable,
@@ -145,6 +150,10 @@ class ACLGraphWrapper:
     def unwrap(self) -> Callable:
         # in case we need to access the original runnable.
         return self.runnable
+
+    def clear_graphs(self) -> None:
+        self.concrete_aclgraph_entries.clear()
+        self.graph_pool = current_platform.get_global_graph_pool()
 
     def __call__(self, *args, **kwargs):
         if not is_forward_context_available():
