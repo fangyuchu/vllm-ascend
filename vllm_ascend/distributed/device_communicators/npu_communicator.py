@@ -93,8 +93,11 @@ class _NpuAll2AllManager:
         if self.has_mega_moe_buffer:
             for buffer in self._mega_moe_buffers:
                 buffer.update_mask_buffer(rank, masked)
-        else:
-            self._rebuild_elastic_info()
+        # MegaMoe masks through its buffers, but the same deployment can still run
+        # a plain-MC2 batch (large batches fall back to MC2), so every
+        # elastic_info entry keeps following the dead set instead of going stale
+        # once a buffer is bound.
+        self._rebuild_elastic_info()
 
     def query_active_mask(self) -> torch.Tensor:
         """Per-EP-rank mask (1=dead, 0=live) as a CPU tensor, matching the
@@ -124,6 +127,8 @@ class _NpuAll2AllManager:
                 buffer.get_local_buffer_tensor(torch.uint8).zero_()
                 buffer.clean_mask_buffer()
             self._dead.clear()
+            # Every rank is replayed, so the entries must stop masking it too.
+            self._rebuild_elastic_info()
 
     def get_elastic_info(self, num_physical_experts: int | None = None) -> torch.Tensor:
         """The device elastic_info tensor for the next MC2 dispatch/combine.

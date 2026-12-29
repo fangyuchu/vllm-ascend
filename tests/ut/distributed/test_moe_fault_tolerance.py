@@ -118,7 +118,9 @@ def test_mega_moe_cleanup_and_mask_replay_preserve_captured_storage():
     for buffer, address in zip(buffers, addresses):
         assert buffer.mask_buffer.tolist() == [0, 0, 0, 1]
         assert buffer.mask_buffer.data_ptr() == address
-    assert not manager.get_elastic_info().any()
+    # The legacy entry follows the dead set too, so an MC2 fallback batch in a
+    # MegaMoe deployment does not dispatch to a rank the buffers already masked.
+    assert manager.get_elastic_info().tolist() == [1, 3, 0, 0, 0, 1, 2, -1, 0, 1, 2, -1]
 
 
 def test_mc2_elastic_info_stays_dense_and_keeps_its_address():
@@ -150,6 +152,33 @@ def test_mc2_elastic_info_is_per_model_slot_count():
     assert manager.get_elastic_info(32).tolist() == [1, 3, 0, 24, 0, -1, 1, 2, 0, 2, 3, -1]
     assert manager.get_elastic_info(8).tolist() == [1, 3, 0, 6, 0, -1, 1, 2, 0, 2, 3, -1]
     # Captured graphs keep the storage they were captured with.
+    assert manager.get_elastic_info(32) is target and target.data_ptr() == target_address
+    assert manager.get_elastic_info(8) is drafter and drafter.data_ptr() == drafter_address
+
+
+def test_mega_moe_keeps_per_model_elastic_info_in_sync():
+    """MegaMoe masks through its buffers, but MC2 fallback batches read elastic_info."""
+    manager = _NpuAll2AllManager(4, torch.device("cpu"))
+    manager.set_num_local_physical_experts(8)  # target: 8 slots per EP rank
+    manager.register_elastic_info(2)  # drafter: 2 slots per EP rank
+    buffer = FakeSymmBuffer()
+    manager.bind_mega_moe_buffer(buffer)
+    target = manager.get_elastic_info(32)
+    drafter = manager.get_elastic_info(8)
+    target_address, drafter_address = target.data_ptr(), drafter.data_ptr()
+
+    manager.update_mask(1)
+    assert buffer.mask_buffer.tolist() == [0, 1, 0, 0]
+    assert manager.get_elastic_info(32).tolist() == [1, 3, 0, 24, 0, -1, 1, 2, 0, 2, 3, -1]
+    assert manager.get_elastic_info(8).tolist() == [1, 3, 0, 6, 0, -1, 1, 2, 0, 2, 3, -1]
+
+    # Retry replays every rank, so both entries must stop masking it as well.
+    manager.clean_buffers()
+    assert not buffer.mask_buffer.any()
+    assert manager.get_elastic_info(32).tolist() == [1, 4, 0, 32, 0, 1, 2, 3, 0, 1, 2, 3]
+    assert manager.get_elastic_info(8).tolist() == [1, 4, 0, 8, 0, 1, 2, 3, 0, 1, 2, 3]
+
+    # Rebuilt in place: captured graphs keep pointing at the same storage.
     assert manager.get_elastic_info(32) is target and target.data_ptr() == target_address
     assert manager.get_elastic_info(8) is drafter and drafter.data_ptr() == drafter_address
 
