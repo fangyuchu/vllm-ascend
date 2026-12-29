@@ -35,6 +35,55 @@ from vllm_ascend.distributed.stateless_coordinator import (
 from vllm_ascend.ops.fused_moe.moe_comm_method import setup_moe_comm_method
 
 
+_ELASTIC_EP_RUNTIME_TENSOR_NAMES = frozenset(
+    {
+        "ascend_mc2_mask",
+        "ascend_pertoken_scale",
+        "block_table_buffer",
+        "lim_key_scale",
+        "lim_query_scale",
+        "metadata_buffer",
+        "slot_mapping",
+        "topk_indices_buffer",
+        "valid_mask_buffer",
+    }
+)
+_ELASTIC_EP_WEIGHT_ATTRIBUTE_MARKERS = (
+    "bias",
+    "dequant",
+    "offset",
+    "quant",
+    "scale",
+    "sink",
+    "weight",
+)
+_ELASTIC_EP_WEIGHT_ATTRIBUTE_NAMES = frozenset(
+    {
+        "W_UK_T",
+        "W_UV",
+        "engram_rotation",
+        "mlapo_W_UK_T",
+        "sfa_qsfa_k_nope_clip_alpha",
+    }
+)
+_ELASTIC_EP_ATTENTION_NESTED_WEIGHT_OBJECTS = frozenset({"indexer"})
+_ELASTIC_EP_ATTENTION_WEIGHT_CONTAINERS = frozenset(
+    {
+        "_prolog_v3_weights",
+        "_quant_flashmla_writer_scales",
+    }
+)
+
+
+def _is_elastic_ep_weight_attribute(name: str) -> bool:
+    leaf_name = name.rsplit(".", 1)[-1]
+    if leaf_name in _ELASTIC_EP_RUNTIME_TENSOR_NAMES:
+        return False
+    return leaf_name in _ELASTIC_EP_WEIGHT_ATTRIBUTE_NAMES or any(
+        marker in leaf_name.lower() for marker in _ELASTIC_EP_WEIGHT_ATTRIBUTE_MARKERS
+    )
+
+
 class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
     def __init__(self, worker):
         super().__init__(worker)
@@ -70,7 +119,7 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         all_params_name = []
 
         for name, param in state_dict.items():
-            if name.endswith("expert_map"):
+            if name.endswith("expert_map") or name.rsplit(".", 1)[-1] in _ELASTIC_EP_RUNTIME_TENSOR_NAMES:
                 continue
             ptr = param.data_ptr()
             if ptr not in all_params_ptrs and ptr not in expert_weights_set:
@@ -79,17 +128,38 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
                     all_params_ptrs.add(ptr)
                     all_params_name.append(name)
 
-        def handle_sub_module(submodule, submodule_name):
+        def add_param(param, param_name):
+            data_ptr = param.data_ptr()
+            if data_ptr not in all_params_ptrs and data_ptr not in expert_weights_set:
+                if param.device.type == "npu":
+                    all_params.append(param)
+                    all_params_ptrs.add(data_ptr)
+                    all_params_name.append(param_name)
+
+        def handle_weight_container(container, container_name):
+            if isinstance(container, torch.Tensor):
+                add_param(container, container_name)
+            elif isinstance(container, dict):
+                for key, value in container.items():
+                    handle_weight_container(value, f"{container_name}.{key}")
+            elif isinstance(container, (list, tuple)):
+                for index, value in enumerate(container):
+                    handle_weight_container(value, f"{container_name}.{index}")
+
+        def handle_sub_module(submodule, submodule_name, *, attention_impl=False):
             for attr_name, attr_value in submodule.__dict__.items():
+                attr_full_name = f"{submodule_name}.{attr_name}"
                 if isinstance(attr_value, torch.Tensor):
-                    data_ptr = attr_value.data_ptr()
-                    if data_ptr not in all_params_ptrs and data_ptr not in expert_weights_set:
-                        if attr_value.device.type == "npu":
-                            all_params.append(attr_value)
-                            all_params_ptrs.add(data_ptr)
-                            all_params_name.append(submodule_name + "." + attr_name)
-                if isinstance(attr_value, AttentionImplBase):
-                    handle_sub_module(attr_value, submodule_name + "." + attr_name)
+                    if _is_elastic_ep_weight_attribute(attr_name):
+                        add_param(attr_value, attr_full_name)
+                if isinstance(attr_value, AttentionImplBase) or (
+                    attention_impl
+                    and attr_name in _ELASTIC_EP_ATTENTION_NESTED_WEIGHT_OBJECTS
+                    and isinstance(attr_value, nn.Module)
+                ):
+                    handle_sub_module(attr_value, attr_full_name, attention_impl=True)
+                elif attention_impl and attr_name in _ELASTIC_EP_ATTENTION_WEIGHT_CONTAINERS:
+                    handle_weight_container(attr_value, attr_full_name)
 
         for module_name, module in model.named_modules():
             handle_sub_module(module, module_name)
