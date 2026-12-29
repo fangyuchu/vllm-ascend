@@ -1,0 +1,9 @@
+pr: 174
+entries:
+  - category: feature
+    text: >-
+      Fault-tolerant scale-down now works when the target model and its DSpark
+      drafter host different numbers of experts, so a DeepSeek V4.1 deployment
+      with a DSpark drafter can recover from a dead rank instead of being
+      rejected before recovery starts. No configuration change is required.
+    model: DeepSeek-V4.1-Flash
