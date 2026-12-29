@@ -36,8 +36,9 @@ __all__ = [
 ]
 
 # Experts are reloaded in batches; stacking a batch lets one H2D copy and one
-# NZ cast cover all of it.
-_EXPERTS_PER_STACK = 32
+# NZ cast cover all of it. Kept small to bound the peak device memory one
+# stacked copy needs while the surviving ranks still serve.
+_EXPERTS_PER_STACK = 4
 
 # Host threads that prepare one stack of expert tensors in parallel.
 _GATHER_MAX_WORKERS = 8
@@ -184,11 +185,29 @@ def _reload_expert_stack(
 def _get_ckpt_name_mapper(model: torch.nn.Module) -> Callable[[str], str]:
     """Map checkpoint weight names to the names the model's own parameters use."""
     mapper = getattr(model, "hf_to_vllm_mapper", None)
-    if mapper is None:
+    if mapper is not None:
+        return lambda name: mapper._map_name(name) or name
+    # DSpark drafters keep their mtp.{i}.* -> model.layers.{N}.* mapping inside
+    # load_weights instead of declaring hf_to_vllm_mapper, so the reload would
+    # otherwise match raw mtp.*.ffn.experts.* keys against runtime module paths
+    # and find nothing. Reuse the loader's own mapping.
+    remap = getattr(model, "_remap_dspark_name", None)
+    if remap is None:
         # No mapping declared: the checkpoint already uses the model's parameter
         # names (e.g. Qwen3-MoE).
         return lambda name: name
-    return lambda name: mapper._map_name(name) or name
+
+    def dspark_mapper(name: str) -> str:
+        mapped = remap(name)
+        if mapped is None:
+            # Not an mtp.* key: keep it so unrelated names still resolve.
+            return name
+        # The loader renames Ascend expert scales after remapping.
+        if mapped.endswith(".scale"):
+            mapped = mapped[: -len(".scale")] + ".weight_scale"
+        return mapped
+
+    return dspark_mapper
 
 
 def _layer_lookup_keys(layer: torch.nn.Module, module_paths: dict[int, str]) -> set[str]:

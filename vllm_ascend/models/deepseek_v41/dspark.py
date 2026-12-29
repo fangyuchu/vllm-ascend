@@ -516,6 +516,11 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
                 self.moe_layers.append(layer.mlp.experts)
 
         self.extract_moe_parameters(example_moe)
+        # extract_moe_parameters() only fills the layer count when the model has
+        # no MoE layer, so a drafter that does have them must set it here:
+        # EPLB and is_mixture_of_experts() read these counts.
+        self.num_moe_layers = len(self.moe_layers)
+        self.num_layers = len(self.moe_layers)
 
     def forward(
         self,

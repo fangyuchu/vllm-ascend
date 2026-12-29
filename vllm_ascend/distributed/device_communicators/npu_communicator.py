@@ -44,6 +44,12 @@ class _NpuAll2AllManager:
         self._dead: set[int] = set()
         self._num_local_experts: int = 0
         self._mega_moe_buffers: list = []
+        # Per-model elastic_info, keyed by the physical expert slots each EP
+        # rank hosts for that model. The target and a drafter may deliberately
+        # have different expert widths (DeepSeek V4.1 + DSpark), and MC2 reads
+        # num_physical_experts from this tensor, so each model needs its own.
+        # Values are (host tensor, device tensor).
+        self._model_elastic_info: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
         # elastic_info layout: [is_scaling_down, dense ep world size,
         #  shared_expert_rank_num, num_physical_experts] + table1(orig->dense)
@@ -87,8 +93,11 @@ class _NpuAll2AllManager:
         if self.has_mega_moe_buffer:
             for buffer in self._mega_moe_buffers:
                 buffer.update_mask_buffer(rank, masked)
-        else:
-            self._rebuild_elastic_info()
+        # MegaMoe masks through its buffers, but the same deployment can still run
+        # a plain-MC2 batch (large batches fall back to MC2), so every
+        # elastic_info entry keeps following the dead set instead of going stale
+        # once a buffer is bound.
+        self._rebuild_elastic_info()
 
     def query_active_mask(self) -> torch.Tensor:
         """Per-EP-rank mask (1=dead, 0=live) as a CPU tensor, matching the
@@ -118,14 +127,70 @@ class _NpuAll2AllManager:
                 buffer.get_local_buffer_tensor(torch.uint8).zero_()
                 buffer.clean_mask_buffer()
             self._dead.clear()
+            # Every rank is replayed, so the entries must stop masking it too.
+            self._rebuild_elastic_info()
 
-    def get_elastic_info(self) -> torch.Tensor:
-        """The device elastic_info tensor for the next MC2 dispatch/combine."""
+    def get_elastic_info(self, num_physical_experts: int | None = None) -> torch.Tensor:
+        """The device elastic_info tensor for the next MC2 dispatch/combine.
+
+        Without an argument this returns the legacy single-model tensor. Callers
+        that know the batch's global physical expert count (the MC2 dispatcher
+        derives it from the layer's expert map) get the entry registered for
+        that model, so a drafter with a different expert width is not masked
+        with the target's expert count.
+        """
+        if num_physical_experts is None:
+            return self._elastic_info
+        if num_physical_experts % self._ep_world_size:
+            raise ValueError(
+                f"[FT] {num_physical_experts} physical experts do not divide the EP world size "
+                f"({self._ep_world_size}); the model's expert placement is inconsistent."
+            )
+        num_local_experts = num_physical_experts // self._ep_world_size
+        entry = self._model_elastic_info.get(num_local_experts)
+        if entry is not None:
+            return entry[1]
+        message = (
+            f"[FT] no elastic_info is registered for a model hosting {num_local_experts} expert slots "
+            f"per EP rank ({num_physical_experts} physical experts); registered slot counts: "
+            f"{sorted(self._model_elastic_info)}. init_num_local_experts must register every "
+            "EPLB-registered model before graph capture."
+        )
+        if self._dead:
+            # Ranks are already masked: the wrong tensor would drop or duplicate
+            # tokens, so refuse instead of silently using the target's layout.
+            raise RuntimeError(message)
+        # No fault yet, so every entry is still all-zero and the legacy tensor
+        # is equivalent. Keep retry-only FT (no EPLB model registered) working.
+        logger.warning_once("%s Falling back to the single-model tensor.", message)
         return self._elastic_info
 
+    def has_elastic_info(self, num_local_experts: int) -> bool:
+        """Whether a model with this many slots per EP rank has its own entry."""
+        return num_local_experts in self._model_elastic_info
+
     def set_num_local_physical_experts(self, num_local_experts: int) -> None:
-        """Record the physical expert slots per EP rank."""
+        """Record the physical expert slots per EP rank (legacy default entry)."""
         self._num_local_experts = num_local_experts
+        self.register_elastic_info(num_local_experts)
+
+    def register_elastic_info(self, num_local_experts: int) -> None:
+        """Allocate this model's elastic_info once; later calls reuse it.
+
+        Tensors are allocated here, at model load and before graph capture, and
+        are only ever rewritten in place afterwards, so captured graphs keep
+        pointing at valid storage.
+        """
+        if self._device is None or num_local_experts in self._model_elastic_info:
+            return
+        size = 4 + 2 * self._ep_world_size
+        host = torch.zeros(size, dtype=torch.int32)
+        device_tensor = torch.zeros(size, dtype=torch.int32, device=self._device)
+        self._model_elastic_info[num_local_experts] = (host, device_tensor)
+        if self._dead:
+            # Ranks died before this model was registered: publish the mask now
+            # instead of leaving an all-zero tensor that would ignore it.
+            self._write_elastic_info(host, device_tensor, num_local_experts)
 
     def orig_to_dense_rank_table(self) -> torch.Tensor:
         """Map each original EP rank to its densified rank (-1 for dead ranks)."""
@@ -135,19 +200,31 @@ class _NpuAll2AllManager:
         return table
 
     def _rebuild_elastic_info(self) -> None:
-        """Rebuild elastic_info from the dead set into the existing device
-        tensor (never reallocates, so captured graphs stay valid)."""
+        """Rebuild every elastic_info from the dead set into the existing device
+        tensors (never reallocates, so captured graphs stay valid)."""
+
+        self._write_elastic_info(self._elastic_info_host, self._elastic_info, self._num_local_experts)
+        for num_local_experts, (host, device_tensor) in self._model_elastic_info.items():
+            self._write_elastic_info(host, device_tensor, num_local_experts)
+
+    def _write_elastic_info(
+        self,
+        host: torch.Tensor,
+        device_tensor: torch.Tensor,
+        num_local_experts: int,
+    ) -> None:
+        """Write one model's dense layout into its existing tensors in place."""
 
         world_size = self._ep_world_size
         alive = sorted(set(range(world_size)) - self._dead)
-        num_physical_experts = len(alive) * self._num_local_experts
+        num_physical_experts = len(alive) * num_local_experts
         table1 = self.orig_to_dense_rank_table()
         table2 = torch.full((world_size,), -1, dtype=torch.int32)
         table2[: len(alive)] = torch.tensor(alive, dtype=torch.int32)
-        self._elastic_info_host.copy_(
+        host.copy_(
             torch.cat([torch.tensor([1, len(alive), 0, num_physical_experts], dtype=torch.int32), table1, table2])
         )
-        self._elastic_info.copy_(self._elastic_info_host, non_blocking=True)
+        device_tensor.copy_(host, non_blocking=True)
 
 
 class NPUCommunicator(DeviceCommunicatorBase):

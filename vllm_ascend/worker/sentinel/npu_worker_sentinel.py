@@ -23,6 +23,7 @@ from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.model_executor.models.interfaces import get_mixture_of_experts_model
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 from vllm.v1.worker.sentinel.eplb_redistribute import (
+    compute_dead_ep_ranks,
     mark_dead_expert_slots_inplace,
     redistribute_expert_placement,
 )
@@ -328,9 +329,18 @@ class WorkerSentinel(GPUWorkerSentinel):
 
     def init_num_local_experts(self) -> None:
         """Record how many per-expert weight tensors this rank hosts after model load."""
-        if self.worker.model_runner.eplb_state is None:
+        eplb_state = self.worker.model_runner.eplb_state
+        if eplb_state is None:
             return
-        get_ep_all2all_manager().set_num_local_physical_experts(_num_local_experts(self._eplb_model_state()))
+        manager = get_ep_all2all_manager()
+        # Every EPLB-registered model needs its own MC2 elastic_info: the target
+        # and a drafter may host a different number of expert slots per EP rank
+        # (DeepSeek V4.1 + DSpark). Register them all here, before graph capture.
+        for model_state in eplb_state.model_states.values():
+            manager.register_elastic_info(_num_local_experts(model_state))
+        # The legacy single-model entry stays the target's, so callers that do
+        # not pass an expert count keep the previous behaviour.
+        manager.set_num_local_physical_experts(_num_local_experts(self._eplb_model_state()))
         # The MC2 token capacity is known only after model load, so check it
         # now and warn if scale_down would be rejected at recovery time.
         self._check_comm_method_supports_scale_down(raise_on_error=False)
@@ -341,7 +351,7 @@ class WorkerSentinel(GPUWorkerSentinel):
         Runs the upstream scale-down flow with Ascend preconditions and a
         dummy-batch runnability check on top.
         """
-        self._validate_scale_down_preconditions()
+        self._validate_scale_down_preconditions(ft_request)
         super().scale_down(ft_request)
 
         # Verify the redistributed model is runnable before reporting healthy.
@@ -361,7 +371,7 @@ class WorkerSentinel(GPUWorkerSentinel):
         self.activate_cpu_group_timeouts(ft_request)
         torch.npu.synchronize()
 
-    def _validate_scale_down_preconditions(self) -> None:
+    def _validate_scale_down_preconditions(self, ft_request: FaultToleranceRequest) -> None:
         """Validate scale-down support before the worker starts recovery."""
         if is_950():
             # TODO: Enable A5 scale-down once CANN supports rank masks and the shared MegaMoE buffer owner is bound.
@@ -397,22 +407,28 @@ class WorkerSentinel(GPUWorkerSentinel):
                     "Please upgrade the CANN/torch_npu version."
                 )
 
+        parallel_config = self.worker.parallel_config
+        dead_ep_ranks = compute_dead_ep_ranks(
+            ft_request.params["dead_dp_ranks"],
+            parallel_config.tensor_parallel_size,
+            parallel_config.prefill_context_parallel_size,
+        )
+
         drafter_info = self._get_drafter_reload_info()
         target_state = self._eplb_model_state()
         target_model = target_state.model
+        self._validate_model_expert_capacity(target_state, dead_ep_ranks, "target")
         validate_expert_reload_methods(target_model.moe_layers)
         if drafter_info is not None:
             draft_state, _, _ = drafter_info
-            if not use_megamoe:
-                # MC2 shares elastic_info across models, so both need the same expert slots per EP rank.
-                draft_num_physical_experts = draft_state.physical_to_logical_map.shape[1]
-                target_num_physical_experts = target_state.physical_to_logical_map.shape[1]
-                if draft_num_physical_experts != target_num_physical_experts:
-                    raise ValueError(
-                        f"[FT] MC2 scale_down requires the drafter's physical expert count "
-                        f"({draft_num_physical_experts}) to match the target's ({target_num_physical_experts})."
-                    )
+            # A drafter may deliberately host a different number of experts than
+            # the target; MC2 masks each model with its own elastic_info, so the
+            # counts no longer have to match. Each model still needs enough
+            # redundancy to re-host its own logical experts.
+            self._validate_model_expert_capacity(draft_state, dead_ep_ranks, "drafter")
             validate_expert_reload_methods(draft_state.model.moe_layers)
+        if not use_megamoe:
+            self._validate_mc2_elastic_info_registered(target_state, drafter_info)
         validate_expert_checkpoint_layout(
             target_model,
             config.model_config,
@@ -421,6 +437,66 @@ class WorkerSentinel(GPUWorkerSentinel):
         if drafter_info is not None:
             draft_state, draft_model_config, draft_load_config = drafter_info
             validate_expert_checkpoint_layout(draft_state.model, draft_model_config, draft_load_config)
+
+    def _validate_model_expert_capacity(
+        self,
+        model_state: EplbModelState,
+        dead_ep_ranks: set[int],
+        role: str,
+    ) -> None:
+        """Check one model can re-host every logical expert on the surviving ranks.
+
+        Scale-down keeps the EP world size and each rank's slot count, so the
+        surviving ranks must still hold at least one slot per logical expert:
+        (E - k) * slots_per_rank >= L, i.e. redundancy >= L * k / (E - k).
+        This is a capacity bound, not a placement guarantee:
+        redistribute_expert_placement still fails if the live placement cannot
+        spare a slot for a missing expert.
+        """
+        ep_world_size = get_ep_group().world_size
+        num_physical = model_state.physical_to_logical_map.shape[1]
+        num_logical = model_state.logical_replica_count.shape[1]
+        if num_physical % ep_world_size:
+            raise ValueError(
+                f"[FT] scale_down requires the {role} model's {num_physical} physical experts "
+                f"to divide the EP world size ({ep_world_size})."
+            )
+        num_dead = len(dead_ep_ranks)
+        if num_dead >= ep_world_size:
+            raise ValueError(
+                f"[FT] scale_down cannot remove {num_dead} of {ep_world_size} EP ranks; "
+                "no rank would survive to host the experts."
+            )
+        num_redundant = num_physical - num_logical
+        required = -(-num_logical * num_dead // (ep_world_size - num_dead))
+        if num_redundant < required:
+            config_name = (
+                "eplb_config.draft_num_redundant_experts" if role == "drafter" else "eplb_config.num_redundant_experts"
+            )
+            raise ValueError(
+                f"[FT] scale_down requires the {role} model to carry at least {required} redundant "
+                f"experts to re-host {num_logical} logical experts on {ep_world_size - num_dead} "
+                f"surviving EP ranks (it has {num_redundant}); raise {config_name}."
+            )
+
+    def _validate_mc2_elastic_info_registered(
+        self,
+        target_state: EplbModelState,
+        drafter_info: tuple[EplbModelState, ModelConfig, LoadConfig] | None,
+    ) -> None:
+        """Every MC2 model needs its own elastic_info entry registered at model load."""
+        manager = get_ep_all2all_manager()
+        models = [("target", target_state)]
+        if drafter_info is not None:
+            models.append(("drafter", drafter_info[0]))
+        for role, model_state in models:
+            num_local_experts = _num_local_experts(model_state)
+            if not manager.has_elastic_info(num_local_experts):
+                raise ValueError(
+                    f"[FT] MC2 scale_down requires an elastic_info entry for the {role} model's "
+                    f"{num_local_experts} expert slots per EP rank; init_num_local_experts did not "
+                    "register it."
+                )
 
     def _max_reachable_num_tokens(self) -> int:
         """Largest batch in tokens: max_num_batched_tokens or the largest graph capture size."""
