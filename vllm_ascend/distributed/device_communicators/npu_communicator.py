@@ -15,6 +15,8 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from collections.abc import Sequence
+
 import torch
 import torch.distributed as dist
 from vllm.distributed.device_communicators.base_device_communicator import DeviceCommunicatorBase
@@ -27,6 +29,7 @@ from vllm_ascend.distributed.device_communicators.int8_all_reduce import (
 )
 from vllm_ascend.distributed.device_communicators.mxfp8_all_reduce import Mxfp8AllReduce
 from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
+from vllm_ascend.utils import current_stream
 
 
 class _NpuAll2AllManager:
@@ -261,9 +264,22 @@ class NPUCommunicator(DeviceCommunicatorBase):
             self.pyhccl_comm.close()
             self.pyhccl_comm = None
 
-    def batch_isend_irecv(self, p2p_ops: list):
+    def transfer_tensors(
+        self,
+        tensors: Sequence[torch.Tensor],
+        peer_rank: int,
+        is_sender: bool,
+    ) -> None:
         pyhccl_comm = self.pyhccl_comm
         if pyhccl_comm is not None and not pyhccl_comm.disabled:
-            pyhccl_comm.batch_isend_irecv(p2p_ops)
+            stream = current_stream()
+            for tensor in tensors:
+                transfer_tensor = tensor.contiguous()
+                if is_sender:
+                    pyhccl_comm.send(transfer_tensor, peer_rank, stream)
+                else:
+                    pyhccl_comm.recv(transfer_tensor, peer_rank, stream)
+                    if transfer_tensor is not tensor:
+                        tensor.copy_(transfer_tensor)
         else:
             raise ValueError("No PyHccl communicator found")

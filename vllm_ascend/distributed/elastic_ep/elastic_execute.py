@@ -5,7 +5,6 @@ from collections.abc import Iterable, Sequence
 
 import torch
 import torch.nn as nn
-from torch.distributed import P2POp
 from vllm.config import set_current_vllm_config
 from vllm.distributed import get_dp_group, get_ep_group, get_tp_group
 from vllm.distributed.elastic_ep.elastic_execute import ElasticEPScalingExecutor
@@ -115,21 +114,7 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         all_params = [name_to_param[name] for name in common_names]
 
         assert len(all_params) > 0
-        p2p_ops = []
-        for param in all_params:
-            transfer_param = param.contiguous()
-            op = object.__new__(P2POp)
-            op.op = torch.distributed.isend if is_sender else torch.distributed.irecv
-            op.tensor = transfer_param
-            op.group_peer = peer_rank
-            p2p_ops.append(op)
-            if transfer_param is not param:
-                device_comm.batch_isend_irecv(p2p_ops)
-                p2p_ops.clear()
-                if not is_sender:
-                    param.copy_(transfer_param)
-        if p2p_ops:
-            device_comm.batch_isend_irecv(p2p_ops)
+        device_comm.transfer_tensors(all_params, peer_rank, is_sender)
 
     def _prepare_standby_groups(
         self,

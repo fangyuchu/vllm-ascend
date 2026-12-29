@@ -226,14 +226,3 @@ class PyHcclCommunicator:
             self.comm,
             aclrtStream_t(stream.npu_stream),
         )
-
-    def batch_isend_irecv(self, p2p_ops: list, stream=None):
-        if self.disabled:
-            return
-        if stream is None:
-            stream = current_stream()
-        for op in p2p_ops:
-            if op.op is torch.distributed.isend:
-                self.send(op.tensor, op.group_peer, stream)
-            elif op.op is torch.distributed.irecv:
-                self.recv(op.tensor, op.group_peer, stream)
